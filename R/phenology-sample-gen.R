@@ -28,7 +28,8 @@ library(arrow)
 country   <- "usa"                              # fallback when no args are passed
 variables <- c("ndvi", "fpar", "soil_moisture") # phenology variables to generate
 
-proc_root    <- "/Users/kdoerkse/Documents/UCT/AgImpacts"
+# Same knob as crop-data-gen-cybench.R, so one export points both at the share.
+proc_root    <- Sys.getenv("AGIMPACTS_ROOT", "/Users/kdoerkse/Documents/UCT/AgImpacts")
 cybench_dir  <- file.path(proc_root, "cy-bench", "cybench-data")
 cybench_poly <- file.path(proc_root, "cy-bench", "polygons")
 county_shp   <- file.path(proc_root, "us_county_2020_shapefile", "cb_2020_us_county_20m.shp")
