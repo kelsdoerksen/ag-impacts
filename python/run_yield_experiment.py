@@ -28,10 +28,16 @@ county out-yields a marginal one by more than weather ever moves either. A
 model can therefore post a healthy R2 having learned only the map. Three
 numbers separate that from forecast skill:
 
-    r2            absolute, on kg/ha. Includes the between-unit spread.
+    r2            absolute, on kg/ha. Includes the between-unit spread, so it
+                  is ~0.8-0.9 for almost any model. Do not quote it as skill.
+    r2_anom       1 - SSE/SSE_clim: the share of each unit's interannual
+                  variance (about its own training-only baseline) the model
+                  explains. = 1 - (1 - skill)^2. The R2 to quote.
     rmse_clim     the per-unit climatology null: predict each unit's own mean
                   (or its fitted trend, with --detrend), fit on TRAINING years
                   only. This is the bar a forecast has to clear.
+    rmse_clim_pct rmse_clim as % of mean yield, to sit beside rmse_pct:
+                  "model off by X% of normal yield, climatology by Y%".
     skill         1 - rmse/rmse_clim. Positive means the features beat
                   climatology; negative means they are worse than knowing
                   nothing but the district.
@@ -112,6 +118,24 @@ def _r2(y, p) -> float:
     return float("nan") if ss_tot == 0 else 1.0 - ss_res / ss_tot
 
 
+def _r2_anom(y, p, c) -> float:
+    """Share of the squared anomaly about the unit's own baseline that the model
+    removes: 1 - SSE(model) / SSE(climatology), with the denominator UNCENTRED.
+
+    This is the "proportion of interannual variance explained" and equals
+    1 - (1 - skill)^2. Centring the denominator on the anomalies' own mean (as
+    _r2 does) is wrong here: within one held-out year that mean is the year's
+    national shock, so the score becomes skill against an oracle that already
+    knows the shock -- a model that reproduces climatology exactly scored -4.1
+    in a synthetic drought year instead of 0, and one that predicted the shock
+    exactly scored -0.01 instead of +0.56. Same bug as fixed in
+    run_loo_experiment.py in 7fdac09.
+    """
+    y, p, c = (np.asarray(v, float) for v in (y, p, c))
+    ss_clim = float(((y - c) ** 2).sum())
+    return float("nan") if ss_clim == 0 else 1.0 - float(((y - p) ** 2).sum()) / ss_clim
+
+
 def _rmse(y, p) -> float:
     return float(np.sqrt(np.mean((np.asarray(y, float) - np.asarray(p, float)) ** 2)))
 
@@ -134,10 +158,11 @@ def score(df: pd.DataFrame) -> dict:
         "mae": float(np.mean(np.abs(y - p))),
         "r2": _r2(y, p),
         "rmse_clim": rmse_c,
+        "rmse_clim_pct": 100.0 * rmse_c / float(y.mean()) if y.mean() else float("nan"),
         "skill": 1.0 - rmse / rmse_c if rmse_c else float("nan"),
         "r_raw": _r(y, p),
         "r_anom": _r(y - c, p - c),
-        "r2_anom": _r2(y - c, p - c),
+        "r2_anom": _r2_anom(y, p, c),
         "bias": float(np.mean(p - y)),
         "sd_ratio_anom": (float(np.std(p - c) / np.std(y - c))
                           if np.std(y - c) else float("nan")),
@@ -920,7 +945,8 @@ def main(argv=None):
                 .agg(n=("y_true", "size"), mean_yield=("y_true", "mean"),
                      rmse=("sq", lambda s: float(np.sqrt(s.mean()))),
                      rmse_clim=("sq_clim", lambda s: float(np.sqrt(s.mean()))))
-                .assign(skill=lambda d: 1 - d.rmse / d.rmse_clim)
+                .assign(skill=lambda d: 1 - d.rmse / d.rmse_clim,
+                        r2_anom=lambda d: 1 - (d.rmse / d.rmse_clim) ** 2)
                 .reset_index().sort_values("skill", ascending=False))
     unit.to_csv(run_dir / "metrics_by_unit.csv", index=False)
 
@@ -952,8 +978,9 @@ def main(argv=None):
                (["auc"] if "auc" in fold_df.columns else [])
     else:
         cols = ["scope", "n", "n_units", "n_folds", "rmse", "rmse_pct", "rmse_clim",
-                "skill", "r2", "r_anom", "r_space_mean", "bias", "sd_ratio_anom",
-                "alpha", "n_trees"]
+                "rmse_clim_pct",
+                "skill", "r2_anom", "r2", "r_anom", "r_space_mean", "bias",
+                "sd_ratio_anom", "alpha", "n_trees"]
         if ref is not None:
             cols += ["t_rmse", "t_rmse_clim", "t_skill", "t_skill_zero",
                      "t_skill_clim_vs_zero", "t_r"]

@@ -59,7 +59,8 @@ from report_dcpp_era5 import (CSS, line_chart, load_polygons, map_legend,
 
 # Regression metrics worth a column, in reading order. skill first: it is the
 # only one that is zero when the model has learned nothing useful.
-REG_COLS = ["n", "n_units", "n_folds", "skill", "rmse", "rmse_pct", "rmse_clim",
+REG_COLS = ["n", "n_units", "n_folds", "skill", "r2_anom", "rmse", "rmse_pct", "rmse_clim_pct",
+            "rmse_clim",
             "r2", "r_anom", "r_space_mean", "sd_ratio_anom", "bias", "alpha"]
 # delta / zscore runs add their native-unit metrics (see RefTarget in
 # run_yield_experiment.py); the kg/ha columns stay comparable across targets.
@@ -138,7 +139,19 @@ def overall(runs) -> pd.DataFrame:
         for _, x in allrow.iterrows():
             rows.append({"run": r["label"], "run_dir": r["name"],
                          "target": r["target"], **x.to_dict()})
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    # r2_anom is recomputed from skill (it is exactly 1 - (1 - skill)^2), which
+    # also corrects runs written before its denominator was uncentred.
+    if "skill" in df.columns:
+        reg = df["target"].astype(str) != "direction"
+        df["r2_anom"] = np.where(reg, 1.0 - (1.0 - df["skill"]) ** 2, np.nan)
+    # Runs written before rmse_clim_pct existed: same formula from the columns
+    # they do carry, so old and new runs share one table.
+    if {"rmse_clim", "mean_yield"} <= set(df.columns):
+        derived = 100.0 * df["rmse_clim"] / df["mean_yield"].where(df["mean_yield"] != 0)
+        df["rmse_clim_pct"] = (df["rmse_clim_pct"].fillna(derived)
+                               if "rmse_clim_pct" in df.columns else derived)
+    return df
 
 
 def table(df: pd.DataFrame, cols, ref: str | None = None) -> str:
@@ -210,10 +223,13 @@ def year_charts(runs, metric: str, ylab: str, ylim, w=760, h=300) -> str:
 # "large" on some and "small" on others.
 METRIC_KINDS = {
     "skill":      ("diverging", "up",   "skill vs each district's own climatology"),
+    "r2_anom":    ("diverging", "up",   "share of the district's interannual variance explained"),
     "acc":        ("magnitude", "up",   "direction accuracy"),
     "rmse":       ("magnitude", "down", "RMSE (kg/ha)"),
     "rmse_clim":  ("magnitude", "down", "climatology RMSE (kg/ha)"),
     "rmse_pct":   ("magnitude", "down", "RMSE as % of the district's mean yield"),
+    "rmse_clim_pct": ("magnitude", "down",
+                      "climatology RMSE as % of the district's mean yield"),
     "mean_yield": ("magnitude", "up",   "mean yield (kg/ha)"),
     "n":          ("magnitude", "up",   "held-out years scored"),
 }
@@ -230,6 +246,11 @@ def derive(u: pd.DataFrame) -> pd.DataFrame:
     u = u.copy()
     if {"rmse", "mean_yield"} <= set(u.columns):
         u["rmse_pct"] = 100.0 * u["rmse"] / u["mean_yield"].replace(0, pd.NA)
+    if {"rmse", "rmse_clim"} <= set(u.columns):
+        u["r2_anom"] = 1.0 - (u["rmse"] / u["rmse_clim"].where(u["rmse_clim"] != 0)) ** 2
+    if {"rmse_clim", "mean_yield"} <= set(u.columns):
+        u["rmse_clim_pct"] = (100.0 * u["rmse_clim"]
+                              / u["mean_yield"].where(u["mean_yield"] != 0))
     return u
 
 
