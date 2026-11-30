@@ -26,6 +26,11 @@ Four correlations are reported per (AOI, feature, member):
               completeness, not as the skill number.
   r_anom      same pairs after removing each unit's own mean from both sides.
               This is the interannual signal -- the honest headline.
+  r_anom_detr same, after removing each unit's own LINEAR TREND (not just its
+              mean) from both sides. A shared warming trend makes r_anom high
+              for temperature features without any year-to-year skill, and the
+              yield experiment detrends its target, so only this part of the
+              agreement can carry over to yield skill.
   r_time      per unit across years, then averaged over units. Same quantity as
               r_anom but unit-by-unit, so its spread shows whether skill is
               uniform or carried by a few units.
@@ -443,6 +448,30 @@ def add_anomalies(df: pd.DataFrame) -> pd.DataFrame:
                      d_anom=df["dcpp"] - g["dcpp"].transform("mean"))
 
 
+def detrended_anomalies(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Residuals from each unit's own OLS line in harvest_year, each side separately.
+
+    Fitted per source for the same reason add_anomalies centres per source: a
+    difference in trend between ERA5 and DCPP is a bias to report, not a
+    shared signal to correlate. Units with fewer than MIN_N_PER_GROUP years
+    have no meaningful trend and are left out (NaN).
+    """
+    e = np.full(len(df), np.nan)
+    d = np.full(len(df), np.nan)
+    pos = {k: i for i, k in enumerate(df.index)}
+    for _, g in df.groupby("adm2_id"):
+        if len(g) < MIN_N_PER_GROUP:
+            continue
+        t = g["harvest_year"].to_numpy(float)
+        if np.ptp(t) == 0:
+            continue
+        idx = [pos[k] for k in g.index]
+        for src, out in (("era5", e), ("dcpp", d)):
+            v = g[src].to_numpy(float)
+            out[idx] = v - np.polyval(np.polyfit(t, v, 1), t)
+    return e, d
+
+
 def yearly_metrics(df: pd.DataFrame) -> pd.DataFrame:
     """One row per harvest year: the cross-unit (spatial) skill for that year.
 
@@ -486,7 +515,8 @@ def metrics(df: pd.DataFrame) -> dict:
         "dcpp_sd": float(np.std(d)) if len(d) else np.nan,
     }
     if len(df) < MIN_N_POOLED:
-        out.update(r_pooled=np.nan, r_anom=np.nan, bias=np.nan, mae=np.nan,
+        out.update(r_pooled=np.nan, r_anom=np.nan, r_anom_detr=np.nan,
+                   bias=np.nan, mae=np.nan,
                    rmse=np.nan, sd_ratio_anom=np.nan, sd_ratio_raw=np.nan,
                    r_time=np.nan, r_time_sd=np.nan, n_units_scored=0,
                    r_space=np.nan, r_space_sd=np.nan, n_years_scored=0,
@@ -500,6 +530,9 @@ def metrics(df: pd.DataFrame) -> dict:
     ea = anom["e_anom"].to_numpy(dtype=float)
     da = anom["d_anom"].to_numpy(dtype=float)
     out["r_anom"] = _r(ea, da)
+    et, dt = detrended_anomalies(df)
+    ok = np.isfinite(et) & np.isfinite(dt)
+    out["r_anom_detr"] = _r(et[ok], dt[ok]) if ok.sum() >= MIN_N_POOLED else np.nan
     out["bias"] = float(np.mean(d - e))
     out["mae"] = float(np.mean(np.abs(d - e)))
     out["rmse"] = float(np.sqrt(np.mean((d - e) ** 2)))
@@ -566,7 +599,7 @@ def ensemble_mean(pairs: pd.DataFrame) -> pd.DataFrame:
 
 
 LEAD_COLUMNS = ["aoi", "member", "feature", "forecast_year", "slice_policy",
-                "r_anom", "r_time",
+                "r_anom", "r_anom_detr", "r_time",
                 "r_acc", "r_space", "r_pooled", "bias", "rmse", "sd_ratio_anom",
                 "n_pairs", "n_units", "n_years"]
 
@@ -579,6 +612,7 @@ def order_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 METRIC_NOTES = {
     "r_anom": "unit means removed from both sides; interannual skill (headline)",
+    "r_anom_detr": "unit linear trends removed from both sides; interannual skill without shared trend",
     "r_time": "mean of per-unit temporal r; r_time_sd is its spread across units",
     "r_acc": "anomaly correlation coefficient: per-year cross-unit r on anomalies, averaged over years",
     "r_space": "per-year cross-unit r on RAW values, averaged; climatology-dominated",
