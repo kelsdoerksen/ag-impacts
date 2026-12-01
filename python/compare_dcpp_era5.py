@@ -712,10 +712,17 @@ def main(argv=None):
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--skip-build", action="store_true",
                    help="only read existing parquets and correlate")
+    p.add_argument("--build-only", action="store_true",
+                   help="run the era5_features.py builds and stop: no join, no "
+                        "correlations. For --reduce dekads on large AOIs, where "
+                        "the long pairs table is ~27x the season one (BR: "
+                        "~127M rows, several GB in memory)")
     p.add_argument("--overwrite", action="store_true", help="rebuild stage 2/3 outputs")
     p.add_argument("--tag", default=None, help="suffix for the output filenames")
     p.add_argument("--go", action="store_true", help="without this, print the plan and exit")
     a = p.parse_args(argv)
+    if a.build_only and a.skip_build:
+        p.error("--build-only and --skip-build are opposites; pass one")
 
     share = _resolve_share(a.share)
     era5_root = Path(a.era5_root) if a.era5_root else share / "era5"
@@ -860,6 +867,25 @@ def main(argv=None):
                 failures.append((aoi, "ERA5", "build"))
                 continue
 
+        if a.build_only:
+            for fy in fys:
+                a.forecast_year = fy
+                dcpp_src = src_for(fy)
+                for mem in mems:
+                    source = f"{MODEL}_{mem}"
+                    d_dir = dcpp_dir(dcpp_root, aoi, mem)
+                    have_d = available_years(d_dir, aoi, source, fy, dcpp_src, a.stage)
+                    if not have_d:
+                        print(f"      {source} FY{fy}: no initialisations present -- skipping")
+                        failures.append((aoi, f"{source} FY{fy}", "no source years on disk"))
+                        continue
+                    print(f"      building {source} FY{fy} ({years_spec(have_d)}) ...", flush=True)
+                    cmd = build_cmd(a, aoi, source, d_dir, fy, have_d)
+                    if not run_build(cmd, aoi_out / "logs" /
+                                     f"{aoi}_{source}_{lead_tag(fy, a.slice_policy).rstrip('_')}.log"):
+                        failures.append((aoi, f"{source} FY{fy}", "build"))
+            continue
+
         era5 = _load_side(e_dir, aoi, a.crop, 0, harvest_years, a.reduce, fixed,
                           f"{aoi}/ERA5")
         if era5.empty:
@@ -985,6 +1011,11 @@ def main(argv=None):
             for q in paths:
                 print(f"      -> {q.name}")
 
+    if a.build_only:
+        print(f"\nbuild-only: {len(failures)} failure(s)"
+              + "".join(f"\n  {x}" for x in failures)
+              + f"\nlogs in {out_dir}/{{AOI}}/logs; no comparison run")
+        return 1 if failures else 0
     if not all_rows:
         raise SystemExit("no comparable data produced -- see the logs in "
                          f"{out_dir / 'logs'}")
