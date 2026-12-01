@@ -79,10 +79,12 @@ MODEL = "EC-Earth3" # default, will run with other models in the future as well
 META = {
     "adm2_id", "adm2", "adm1", "harvest_year", "hindcast_start",
     "forecast_year", "target_year", "season_start", "season_end", "n_blocks",
+    "season_days", "dekads_before",
 }
 
-# aggregate_blocks() names its columns "{feature}_m01" .. "_mNN".
-BLOCK_COL = re.compile(r"^(?P<base>.+)_m\d{2}$")
+# aggregate_blocks() names its columns "{feature}_m01" .. "_mNN";
+# aggregate_dekads() "{feature}_d00" .. "_dNN".
+BLOCK_COL = re.compile(r"^(?P<base>.+)_[md]\d{2}$")
 
 # Setting minimums of points to pool over
 MIN_N_POOLED = 10
@@ -168,7 +170,7 @@ def season_parquet(out_dir: Path, aoi: str, crop: str, forecast_year: int,
     """
     fy_tag = lead_tag(forecast_year, slice_policy)
     tag = "fixed" if fixed_season else crop
-    kind = "blocks" if reduce == "blocks" else "season"
+    kind = reduce if reduce in ("blocks", "dekads") else "season"
     name = f"features_{aoi}_{tag}_{fy_tag}{kind}_{harvest_year}.parquet"
     return out_dir / "features_admin2" / name
 
@@ -313,6 +315,11 @@ def build_cmd(a, aoi: str, source: str, out_dir: Path, forecast_year: int,
         cmd.append(f"--slice-policy={a.slice_policy}")
     if a.season:
         cmd.append(f"--season={a.season}")
+    if a.reduce == "dekads":
+        if a.dekads_before is not None:
+            cmd.append(f"--dekads-before={a.dekads_before}")
+        if a.max_dekads is not None:
+            cmd.append(f"--max-dekads={a.max_dekads}")
     if a.reduce == "blocks":
         cmd.append(f"--block-days={a.block_days}")
         if a.n_blocks:
@@ -354,7 +361,7 @@ def match_columns(df: pd.DataFrame, feats: list[str], reduce: str) -> list[str]:
     resolved from the data rather than from the --features string.
     """
     vals = value_columns(df)
-    if reduce != "blocks":
+    if reduce not in ("blocks", "dekads"):
         return [c for c in vals if c in feats]
     out = []
     for c in vals:
@@ -689,7 +696,11 @@ def main(argv=None):
     p.add_argument("--features", default=",".join(DEFAULT_FEATURES))
     # No "daily": aggregate_daily() emits one row per unit per DAY, keyed on
     # date with no harvest_year column, so it cannot be joined per region-year.
-    p.add_argument("--reduce", choices=["season", "blocks"], default="season")
+    p.add_argument("--reduce", choices=["season", "blocks", "dekads"], default="season")
+    p.add_argument("--dekads-before", type=int, default=None,
+                   help="--reduce dekads: pre-sowing dekads (era5_features default 3)")
+    p.add_argument("--max-dekads", type=int, default=None,
+                   help="--reduce dekads: dekads from sowing (era5_features default 24)")
     p.add_argument("--weight", default="cropland", choices=["cropland", "area", "none"])
     p.add_argument("--crop", default="maize")
     p.add_argument("--cy-country", help="cy-bench country code (default: the AOI tag)")

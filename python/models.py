@@ -9,6 +9,8 @@ Supported types:
     xgb   — XGBRegressor (requires xgboost package)
     ridge — RidgeCV, standardised (linear, heavily regularised)
     enet  — ElasticNetCV, standardised (linear, sparse + regularised)
+    tabpfn — TabPFN v2, a transformer pretrained on synthetic tabular tasks
+             (pip install "tabpfn>=6.4,<7"; see TabPFNModel)
 
 WHY LINEAR MODELS BELONG HERE
 
@@ -61,13 +63,18 @@ XGB_ES_FRAC = 0.2        # share of training years held out to stop on
 XGB_ES_ROUNDS = 50       # stop after this many rounds without improvement
 XGB_ES_MIN_YEARS = 6     # below this, no early stopping (fit the cap)
 
-SUPPORTED_MODELS = ["rf", "gbm", "xgb", "ridge", "enet", "mlp", "logreg"]
+SUPPORTED_MODELS = ["rf", "gbm", "xgb", "ridge", "enet", "mlp", "logreg", "tabpfn"]
 
 # Which models can do which job. ridge/enet are least-squares regressors and
 # logreg is a classifier; the rest do both.
 TASKS = ["regress", "classify"]
-REGRESSORS  = ["rf", "gbm", "xgb", "ridge", "enet", "mlp"]
-CLASSIFIERS = ["rf", "gbm", "xgb", "mlp", "logreg"]
+REGRESSORS  = ["rf", "gbm", "xgb", "ridge", "enet", "mlp", "tabpfn"]
+CLASSIFIERS = ["rf", "gbm", "xgb", "mlp", "logreg", "tabpfn"]
+
+# TabPFN v2's context limit: it was pretrained on tasks of up to 10k rows and
+# 500 features, and attention cost grows with the square of the context.
+TABPFN_MAX_ROWS = 10_000
+TABPFN_MAX_FEATURES = 500
 
 # Weight decay for the MLP, chosen by grouped CV like the ridge penalty. The
 # useful value spans orders of magnitude for the same reason it does there, but
@@ -148,6 +155,92 @@ class GroupedRidgeCV(RegressorMixin, BaseEstimator):
 
     def score(self, X, y):
         return self._est.score(np.asarray(X, dtype=float), np.asarray(y, dtype=float))
+
+
+class TabPFNModel(BaseEstimator):
+    """TabPFN v2 behind the fit/predict interface the fold runners use.
+
+    WHAT IT IS. A transformer pretrained on millions of synthetic tabular
+    tasks, which "fits" by taking the training rows as context and predicts
+    in one forward pass -- in-context learning, not gradient descent. Built
+    for exactly the regime most AOIs are in (hundreds to a few thousand rows,
+    tens of features), where a forest has too little data to tune itself.
+
+    No hyperparameters are selected, so there is no inner CV to group by
+    year, and so nothing for the held-out year to leak into.
+
+    THE ROW CAP. Above TABPFN_MAX_ROWS (US, BR, AR pooled) the context is
+    subsampled -- by YEAR-STRATIFIED random rows, so every training year stays
+    represented. Recorded in n_context_ so a capped fit is visible.
+
+    VERSION. Always the open v2 checkpoint, requested explicitly. tabpfn >= 6
+    defaults to the gated 2.5 weights, and with an HF token configured it
+    would silently use them -- a different model under the same name. Pinning
+    V2 keeps runs comparable across machines. (2.2.1, the last release that
+    defaulted to v2, pins pandas < 3 and scikit-learn < 1.7; 6.4.1 has no such
+    pins and gives identical v2 predictions, checked 2026-12-01.) Weights
+    download from Hugging Face on first use, no token needed.
+    """
+
+    def __init__(self, task: str = "regress", random_state: int = 42,
+                 n_estimators: int = 8, device: str = "auto",
+                 max_rows: int = TABPFN_MAX_ROWS):
+        self.task = task
+        self.random_state = random_state
+        self.n_estimators = n_estimators
+        self.device = device
+        self.max_rows = max_rows
+
+    def _est(self):
+        try:
+            from tabpfn import TabPFNClassifier, TabPFNRegressor
+        except ImportError as exc:
+            raise ImportError(
+                'tabpfn is not installed: pip install "tabpfn>=6.4,<7"') from exc
+        cls = TabPFNClassifier if self.task == "classify" else TabPFNRegressor
+        kw = dict(n_estimators=self.n_estimators, random_state=self.random_state,
+                  device=self.device, ignore_pretraining_limits=True)
+        try:
+            from tabpfn.constants import ModelVersion
+        except ImportError:                  # tabpfn 2.x: v2 is the default
+            return cls(**kw)
+        return cls.create_default_for_version(ModelVersion.V2, **kw)
+
+    def fit(self, X, y, groups=None):
+        X = np.asarray(X, dtype=np.float32)
+        y = np.asarray(y)
+        if X.shape[1] > TABPFN_MAX_FEATURES:
+            raise ValueError(
+                f"TabPFN takes at most {TABPFN_MAX_FEATURES} features, got "
+                f"{X.shape[1]}; use --reduce season, not dekads/blocks")
+        idx = np.arange(len(X))
+        if len(X) > self.max_rows:
+            rng = np.random.default_rng(self.random_state)
+            g = np.asarray(groups) if groups is not None else np.zeros(len(X))
+            keep = []
+            frac = self.max_rows / len(X)
+            for v in np.unique(g):
+                rows = idx[g == v]
+                k = max(1, int(round(frac * len(rows))))
+                keep.append(rng.choice(rows, min(k, len(rows)), replace=False))
+            idx = np.sort(np.concatenate(keep))[: self.max_rows]
+        self.n_context_ = int(len(idx))
+        self.model_ = self._est().fit(X[idx], y[idx])
+        if self.task == "classify":
+            self.classes_ = self.model_.classes_
+        return self
+
+    def predict(self, X):
+        return self.model_.predict(np.asarray(X, dtype=np.float32))
+
+    def predict_proba(self, X):
+        return self.model_.predict_proba(np.asarray(X, dtype=np.float32))
+
+    def predict_quantiles(self, X, quantiles):
+        """(n, len(quantiles)) from TabPFN's own predictive distribution."""
+        q = self.model_.predict(np.asarray(X, dtype=np.float32),
+                                output_type="quantiles", quantiles=list(quantiles))
+        return np.column_stack([np.asarray(v, float) for v in q])
 
 
 class GroupedMLP(BaseEstimator):
@@ -328,6 +421,8 @@ class YieldModel:
                 ("model", GroupedMLP(task="regress", random_state=random_state,
                                      **self._mlp_kw)),
             ])
+        if model_type == "tabpfn":
+            return TabPFNModel(task="regress", random_state=random_state)
         if model_type == "enet":
             # l1_ratio grid rather than a fixed value: with correlated seasonal
             # aggregates, pure lasso arbitrarily keeps one of a colinear pair,
@@ -374,6 +469,8 @@ class YieldModel:
                 ("model", GroupedMLP(task="classify", random_state=random_state,
                                      **self._mlp_kw)),
             ])
+        if model_type == "tabpfn":
+            return TabPFNModel(task="classify", random_state=random_state)
         if model_type == "logreg":
             # The regularised linear counterpart, and the one to compare the
             # others against: its penalty is chosen by holding out whole years,
@@ -401,7 +498,9 @@ class YieldModel:
         if self.task == "classify" and self.model_type == "xgb":
             self._le = LabelEncoder().fit(np.asarray(y))
             y = self._le.transform(np.asarray(y))
-        if groups is not None and self._uses_groups():
+        if self.model_type == "tabpfn":
+            self._model.fit(X, y, groups=groups)
+        elif groups is not None and self._uses_groups():
             self._model.fit(X, y, model__groups=np.asarray(groups))
         elif groups is not None and self.model_type == "xgb":
             self._fit_xgb_early_stopped(X, y, np.asarray(groups))
@@ -455,6 +554,11 @@ class YieldModel:
         if getattr(self, "_le", None) is not None:
             p = self._le.inverse_transform(np.asarray(p).astype(int))
         return p
+
+    def predict_quantiles(self, X, quantiles):
+        """Predictive quantiles, or None for a model without a distribution."""
+        fn = getattr(self._model, "predict_quantiles", None)
+        return None if fn is None else fn(X, quantiles)
 
     def predict_proba(self, X):
         """Class probabilities, or None for a regressor / a model without them."""

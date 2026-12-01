@@ -7,11 +7,50 @@ predicted from THIS set of engineered features. Swap --source era5 for
 --source dcpp:ens and nothing else changes, so the difference in score is the
 cost of forecasting the weather rather than observing it.
 
-    source      era5 | dcpp:<member> | dcpp:ens      (yield_features.py)
+    source      era5 | dcpp:<member> | dcpp:ens | dcpp:members  (yield_features.py)
     scope       one model per AOI, or --combine for a single pooled model
     split       --test-year Y (one held-out year) or --loo (every year in turn)
-    model       rf | gbm | xgb | ridge | enet         (models.py)
+    model       rf | gbm | xgb | ridge | enet | mlp | tabpfn   (models.py)
     extras      --add ndvi,fpar,soil_moisture,yield_history
+    target      yield | anomaly | delta | zscore | direction | tercile
+    window      --window 3: the target is mean yield over H..H+2
+
+PROBABILISTIC OUTPUT (--prob, and always for tercile / dcpp:members)
+
+Every regression run can also say "P(below-normal) = 0.6". The categories are
+per-unit terciles of the detrended residual, fit on training years only
+(probabilistic.TercileLabeller), so climatology is (1/3, 1/3, 1/3) and every
+skill score is against it. Up to three sets of probabilities per run:
+
+    raw_      dcpp:members only. Count the members' predictions in each
+              tercile: "the spread for free". Climate uncertainty only, so
+              over-confident; reported to show how much.
+    dressed_  each member (or the single prediction) gets a Gaussian kernel
+              sized so the total variance matches the forecast's error on
+              training years it did not see (--dress-folds inner folds).
+    q_        tabpfn only: its own predictive quantiles (per member, pooled).
+
+The unprefixed p_below/p_near/p_above are the best available of q_ > dressed_
+> raw_. Headline: rpss (ranked probability skill score vs climatology), with
+bss_below / auc_below for the decision-relevant category.
+
+PER-MEMBER ENSEMBLES (--source dcpp:members)
+
+    --member-train separate   one model per member, trained and tested on that
+                              member's features (10 fits per fold)
+    --member-train pooled     one model on all members' training rows stacked,
+                              applied to each member's test features
+Either way the prediction is the ensemble mean of the member predictions and
+the spread is theirs. Compare against --source dcpp:ens on the same rows:
+that is the "average the inputs" model, this is "average the outputs".
+
+THREE-YEAR WINDOWS (--window 3)
+
+Target = mean yield over H..H+2, climate = mean of the three seasons' features,
+all three from the initialisation s = H - F for a hindcast. Overlapping
+windows share years, so a fold holding out window H also drops every training
+window that overlaps it (starts H-2 .. H+2). Without that buffer the held-out
+window's own yields are 2/3 of two training targets.
 
 FOLDS ARE WHOLE YEARS, ALWAYS
 
@@ -80,6 +119,10 @@ import pandas as pd
 
 from data_loader import CountyBaseline
 from models import CLASSIFIERS, REGRESSORS, SUPPORTED_MODELS, YieldModel
+from probabilistic import (TERCILE_CLASSES, TercileLabeller, crps_climatology,
+                           crps_ensemble, crps_gaussian_mixture, dressing_sigma,
+                           probs_from_ensemble, probs_from_gaussian_mixture,
+                           reliability_table, score_probabilistic, spread_skill)
 from era5_features import DEFAULT_SLICE_POLICY, SLICE_POLICIES, lead_tag
 from yield_features import COVARIATES, DEFAULT_SHARE, Roots, build, parse_source
 
@@ -455,7 +498,7 @@ def fit_fold_direction(train, test, feats, lab: DirectionLabeller,
 def fit_fold(train: pd.DataFrame, test: pd.DataFrame, feats: list[str],
              model_type: str, target: str, seed: int, detrend: bool,
              mlp_hidden=None, mlp_alpha=None, ref: "RefTarget | None" = None,
-             ref_feature: bool = True):
+             ref_feature: bool = True, quantiles=None):
     """Fit on `train`, predict `test`, return predictions in kg/ha.
 
     The per-unit baseline is fit here, on training rows only, and is used for
@@ -469,9 +512,12 @@ def fit_fold(train: pd.DataFrame, test: pd.DataFrame, feats: list[str],
     is expressed in target units as T_clim = (c - R) / S: the null, and (with
     ref_feature) an extra input. See RefTarget.
     """
+    # One row per unit-year for the baseline: a dcpp:members frame repeats
+    # each yield once per member, which would inflate every unit's count.
+    tb = train.drop_duplicates(["unit", "harvest_year"])
     base = CountyBaseline(detrend=detrend).fit(
-        train["unit"].to_numpy(), train["yield"].to_numpy(),
-        years=train["harvest_year"].to_numpy() if detrend else None)
+        tb["unit"].to_numpy(), tb["yield"].to_numpy(),
+        years=tb["harvest_year"].to_numpy() if detrend else None)
 
     yr_tr = train["harvest_year"].to_numpy() if detrend else None
     yr_te = test["harvest_year"].to_numpy() if detrend else None
@@ -501,19 +547,32 @@ def fit_fold(train: pd.DataFrame, test: pd.DataFrame, feats: list[str],
     # penalty by holding out whole years too.
     model.fit(X_tr, y_tr, groups=train["harvest_year"].to_numpy())
 
+    def to_kgha(v):
+        if target == "anomaly":
+            return base.inverse(test["unit"].to_numpy(), v,
+                                standardize=False, years=yr_te)
+        if ref is not None:
+            return R_te + S_te * v
+        return v
+
     pred = np.asarray(model.predict(X_te), float)
-    if target == "anomaly":
-        pred = base.inverse(test["unit"].to_numpy(), pred,
-                            standardize=False, years=yr_te)
-    elif ref is not None:
-        t_pred = pred
-        pred = R_te + S_te * t_pred
+    t_pred = pred
+    pred = to_kgha(pred)
+    # A monotone map, so quantiles in target units map to quantiles in kg/ha.
+    qk = None
+    if quantiles is not None:
+        qt = model.predict_quantiles(X_te, quantiles)
+        if qt is not None:
+            qk = np.column_stack([to_kgha(qt[:, j]) for j in range(qt.shape[1])])
 
     out = test[["aoi", "unit", "adm2_id", "harvest_year", "yield"]].copy()
     out = out.rename(columns={"yield": "y_true"})
     out["y_pred"] = pred
     out["y_clim"] = clim_te
     out["residual"] = out["y_pred"] - out["y_true"]
+    if qk is not None:
+        for j in range(qk.shape[1]):
+            out[f"_q{j}"] = qk[:, j]
     if ref is not None:
         out["y_ref"], out["s_ref"] = R_te, S_te
         out["t_true"] = (out["y_true"].to_numpy(float) - R_te) / S_te
@@ -522,6 +581,275 @@ def fit_fold(train: pd.DataFrame, test: pd.DataFrame, feats: list[str],
     out.attrs["alpha"] = model.alpha_
     out.attrs["n_trees"] = getattr(model, "n_trees_", None)
     return out, (np.asarray(imp, float) if imp is not None else None)
+
+# ===================== windows, members, probabilities =====================
+
+# Quantile levels asked of a model with a predictive distribution (tabpfn).
+# Equally spaced, so the pooled points behave as an ensemble for CRPS.
+PROB_QUANTILES = np.linspace(0.02, 0.98, 49)
+
+
+def train_rows(years: pd.Series, held, window: int) -> np.ndarray:
+    """Training mask: drop the held-out years and, for windowed targets,
+    every window that shares a year with them (starts within w-1 of one)."""
+    held = np.atleast_1d(held)
+    y = years.to_numpy()
+    d = np.min(np.abs(y[:, None] - held[None, :]), axis=1)
+    return d >= max(1, window)
+
+
+def _fold_kw(a, hidden, ref, ref_feature):
+    return dict(model_type=a.model, target=a.target_fit, seed=a.seed,
+                detrend=a.detrend, mlp_hidden=hidden, mlp_alpha=a.mlp_alpha,
+                ref=ref, ref_feature=ref_feature)
+
+
+def _collapse_members(long: pd.DataFrame) -> pd.DataFrame:
+    """Member rows -> one row per unit-year: ensemble mean, spread, members."""
+    key = ["unit", "harvest_year"]
+    wide = long.pivot_table(index=key, columns="member", values="y_pred")
+    first = long.drop_duplicates(key).set_index(key)
+    keep = [c for c in ("aoi", "adm2_id", "y_true", "y_clim", "y_ref", "s_ref",
+                        "t_true", "t_clim") if c in first.columns]
+    out = first[keep].loc[wide.index].copy()
+    out["y_pred"] = wide.mean(axis=1)
+    out["ens_sd"] = wide.std(axis=1, ddof=1)
+    out["n_members"] = wide.notna().sum(axis=1)
+    if "t_pred" in long.columns:
+        out["t_pred"] = long.groupby(key)["t_pred"].mean().loc[wide.index]
+    for m in wide.columns:
+        out[f"pm_{m}"] = wide[m]
+    qcols = sorted((c for c in long.columns if c.startswith("_q")),
+                   key=lambda c: int(c[2:]))
+    for c in qcols:            # (unit-year, member) quantiles, member-major
+        w = long.pivot_table(index=key, columns="member", values=c).loc[wide.index]
+        for m in w.columns:
+            out[f"{c}_{m}"] = w[m]
+    out["residual"] = out["y_pred"] - out["y_true"]
+    return out.reset_index()
+
+
+def fit_fold_any(train, test, feats, a, hidden, ref, ref_feature, quantiles=None):
+    """fit_fold, or its per-member ensemble when the frame has a member column."""
+    kw = _fold_kw(a, hidden, ref, ref_feature)
+    if "member" not in test.columns:
+        return fit_fold(train, test, feats, quantiles=quantiles, **kw)
+    if a.member_train == "separate":
+        parts, imps = [], []
+        for m in sorted(test["member"].unique()):
+            o, imp = fit_fold(train[train["member"] == m], test[test["member"] == m],
+                              feats, quantiles=quantiles, **kw)
+            parts.append(o.assign(member=m))
+            imps.append(imp)
+        long = pd.concat(parts, ignore_index=True)
+        imps = [i for i in imps if i is not None]
+        imp = np.mean(np.vstack(imps), axis=0) if imps else None
+        attrs = parts[0].attrs
+    else:
+        long, imp = fit_fold(train, test, feats, quantiles=quantiles, **kw)
+        attrs = long.attrs
+        long = long.assign(member=test["member"].to_numpy())
+    out = _collapse_members(long)
+    out.attrs.update(attrs)
+    return out, imp
+
+
+def fit_labeller(train, detrend) -> TercileLabeller:
+    """Tercile edges from the training rows' detrended residuals."""
+    tb = train.drop_duplicates(["unit", "harvest_year"])
+    yrs = tb["harvest_year"].to_numpy() if detrend else None
+    base = CountyBaseline(detrend=detrend).fit(tb["unit"].to_numpy(),
+                                              tb["yield"].to_numpy(), years=yrs)
+    clim = base.inverse(tb["unit"].to_numpy(), np.zeros(len(tb)),
+                        standardize=False, years=yrs)
+    lab = TercileLabeller().fit(tb["unit"].to_numpy(),
+                                tb["yield"].to_numpy(float) - clim)
+    return lab, base
+
+
+def dress_error(train, feats, a, hidden, ref, ref_feature, lab) -> float:
+    """sqrt(SSE_model / SSE_clim) on inner folds of TRAINING years.
+
+    In-sample residuals would understate the error, most of all for a forest,
+    and the dressed probabilities would come out over-confident by exactly
+    that amount. So the training years are split into --dress-folds groups,
+    the full fit (members and all) is repeated without each, and the error is
+    measured on the group left out.
+
+    WHY A RATIO TO CLIMATOLOGY'S ERROR, NOT TO THE UNIT SD. The kernel is
+    sigma = ratio * s(u). The first version used RMS(error / s(u)), and on
+    real HU maize the resulting width ranged 1.0-3.0 x s(u) across folds and
+    tracked the held-out year (r = -0.54 for 3-year windows): the inner-fold
+    error also contains the baseline's own extrapolation error, which depends
+    on which years are held out. A zero forecast then got a fold-dependent
+    width and an AUC(below) of 0.77 from nothing. Measuring the climatology's
+    error on the same inner folds and taking the ratio cancels whatever
+    inflates both, and gives climatology exactly sigma = s(u), i.e. exactly
+    (1/3, 1/3, 1/3) against the Gaussian tercile edges. Errors are scaled by
+    s(u) first so volatile units do not dominate the sums.
+    """
+    yrs = np.array(sorted(train["harvest_year"].unique()))
+    k = min(a.dress_folds, len(yrs))
+    if k < 2:
+        return float("nan")
+    rng = np.random.default_rng(a.seed)
+    # Windowed targets drop every training window within w-1 years of a held
+    # year, so a RANDOM group of 4-5 years would delete nearly all 17 training
+    # windows. Contiguous blocks lose only their two edges.
+    groups = (np.array_split(yrs, k) if a.window > 1
+              else np.array_split(rng.permutation(yrs), k))
+    sse_m, sse_c = 0.0, 0.0
+    for grp in groups:
+        tr = train[train_rows(train["harvest_year"], grp, a.window)]
+        va = train[train["harvest_year"].isin(grp)]
+        if tr["harvest_year"].nunique() < 3 or va.empty:
+            continue
+        o, _ = fit_fold_any(tr, va, feats, a, hidden, ref, ref_feature)
+        sd = lab.sd_for(o["unit"])
+        y = o["y_true"].to_numpy(float)
+        sse_m += float((((y - o["y_pred"].to_numpy(float)) / sd) ** 2).sum())
+        sse_c += float((((y - o["y_clim"].to_numpy(float)) / sd) ** 2).sum())
+    if sse_c <= 0:
+        return float("nan")
+    return float(np.sqrt(sse_m / sse_c))
+
+
+def add_probabilities(train, pred, feats, a, hidden, ref, ref_feature) -> pd.DataFrame:
+    """Tercile probabilities (and CRPS) for one fold's regression predictions."""
+    lab, _ = fit_labeller(train, a.detrend)
+    units = pred["unit"].to_numpy()
+    q1, q2 = lab.edges_for(units)
+    clim = pred["y_clim"].to_numpy(float)
+    rt = pred["y_true"].to_numpy(float) - clim
+    pred = pred.assign(y_cat=lab.label(units, rt), q1=q1, q2=q2, resid_true=rt,
+                       resid_pred=pred["y_pred"].to_numpy(float) - clim)
+    pred["crps_clim"] = crps_climatology(lab, units, rt)
+    sd_u = lab.sd_for(units)
+
+    pm = [c for c in pred.columns if c.startswith("pm_")]
+    members = pred[pm].to_numpy(float) - clim[:, None] if pm else None
+    variants = []
+    if members is not None:
+        P = probs_from_ensemble(members, q1, q2)
+        for i, c in enumerate(TERCILE_CLASSES):
+            pred[f"raw_p_{c}"] = P[:, i]
+        pred["raw_crps"] = crps_ensemble(members, rt)
+        variants.append("raw_")
+
+    qc = [c for c in pred.columns if c.startswith("_q")]
+    if qc:
+        pts = pred[qc].to_numpy(float) - clim[:, None]
+        P = probs_from_ensemble(pts, q1, q2)
+        for i, c in enumerate(TERCILE_CLASSES):
+            pred[f"q_p_{c}"] = P[:, i]
+        pred["q_crps"] = crps_ensemble(pts, rt)
+        variants.append("q_")
+        pred = pred.drop(columns=qc)
+
+    if a.dress_folds and a.dress_folds > 1:
+        rel = dress_error(train, feats, a, hidden, ref, ref_feature, lab)
+        if np.isfinite(rel):
+            err_var = (rel * sd_u) ** 2
+            centre = members if members is not None else pred["resid_pred"].to_numpy(float)
+            if members is not None:
+                var_m = np.nan_to_num(np.nanvar(members, axis=1, ddof=1))
+                sig = np.sqrt(np.maximum(err_var - var_m, 0.1 * err_var))
+            else:
+                sig = np.sqrt(err_var)
+            P = probs_from_gaussian_mixture(centre, sig, q1, q2)
+            for i, c in enumerate(TERCILE_CLASSES):
+                pred[f"dressed_p_{c}"] = P[:, i]
+            pred["dressed_crps"] = crps_gaussian_mixture(centre, sig, rt)
+            pred["dress_sigma"] = sig
+            pred.attrs["dress_rel_err"] = rel
+            variants.append("dressed_")
+
+    best = next((v for v in ("q_", "dressed_", "raw_") if v in variants), None)
+    if best:
+        for c in TERCILE_CLASSES:
+            pred[f"p_{c}"] = pred[f"{best}p_{c}"]
+        pred["crps"] = pred[f"{best}crps"]
+    pred.attrs["prob_variants"] = variants
+    pred.attrs["prob_best"] = best
+    return pred
+
+
+def prob_metrics(df: pd.DataFrame, variants) -> dict:
+    out = {}
+    if "p_below" not in df.columns:
+        return out
+    out.update(score_probabilistic(df))
+    for v in variants:
+        out.update(score_probabilistic(df, v))
+    out.update(spread_skill(df))
+    return out
+
+
+def fit_fold_tercile(train, test, feats, a, hidden):
+    """Classify below / near / above normal; probabilities averaged over members.
+
+    The labeller (per-unit tercile edges on detrended residuals) is fit on the
+    training rows inside the fold. With dcpp:members each member's features
+    give a probability vector, and the forecast is their average -- for
+    --member-train separate, from that member's own classifier.
+    """
+    lab, base = fit_labeller(train, a.detrend)
+
+    def resid(df):
+        yrs = df["harvest_year"].to_numpy() if a.detrend else None
+        c = base.inverse(df["unit"].to_numpy(), np.zeros(len(df)),
+                         standardize=False, years=yrs)
+        return df["yield"].to_numpy(float) - c, c
+
+    r_tr, _ = resid(train)
+    y_tr = lab.label(train["unit"].to_numpy(), r_tr)
+    ok = pd.notna(y_tr)
+    if len(np.unique(y_tr[ok].astype(str))) < 2:
+        return None, None
+
+    def fit_predict(tr, ytr, te):
+        model = YieldModel(a.model, random_state=a.seed, task="classify",
+                           mlp_hidden=hidden, mlp_alpha=a.mlp_alpha)
+        model.fit(tr[feats], ytr.astype(str), groups=tr["harvest_year"].to_numpy())
+        P = np.asarray(model.predict_proba(te[feats]), float)
+        cls = [str(c) for c in model.classes_]
+        full = np.zeros((len(te), 3))
+        for i, c in enumerate(TERCILE_CLASSES):
+            if c in cls:
+                full[:, i] = P[:, cls.index(c)]
+        imp = model.feature_importances_
+        return full, (np.asarray(imp, float) if imp is not None else None)
+
+    tr = train[ok]
+    ytr = y_tr[ok]
+    if "member" in test.columns and a.member_train == "separate":
+        P = np.zeros((len(test), 3))
+        imps = []
+        for m in sorted(test["member"].unique()):
+            sm, tm = (tr["member"] == m).to_numpy(), (test["member"] == m).to_numpy()
+            P[tm], imp = fit_predict(tr[sm], ytr[sm], test[tm])
+            imps.append(imp)
+        imps = [i for i in imps if i is not None]
+        imp = np.mean(np.vstack(imps), axis=0) if imps else None
+    else:
+        P, imp = fit_predict(tr, ytr, test)
+
+    r_te, c_te = resid(test)
+    out = test[["aoi", "unit", "adm2_id", "harvest_year"]].copy()
+    out["y_true"] = test["yield"].to_numpy(float)
+    out["y_clim"] = c_te
+    out["resid_true"] = r_te
+    for i, c in enumerate(TERCILE_CLASSES):
+        out[f"p_{c}"] = P[:, i]
+    if "member" in test.columns:
+        out = (out.groupby(["aoi", "unit", "adm2_id", "harvest_year"], as_index=False)
+               .mean(numeric_only=True))
+    q1, q2 = lab.edges_for(out["unit"].to_numpy())
+    out["q1"], out["q2"] = q1, q2
+    out["y_cat"] = lab.label(out["unit"].to_numpy(), out["resid_true"].to_numpy())
+    out["y_pred_cat"] = np.array(TERCILE_CLASSES)[
+        out[[f"p_{c}" for c in TERCILE_CLASSES]].to_numpy().argmax(axis=1)]
+    return out, imp
 
 
 def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
@@ -547,15 +875,31 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
     classes = lab.classes() if lab else None
     hidden = ([int(x) for x in a.mlp_hidden.split(",") if x.strip()]
               if getattr(a, "mlp_hidden", None) else None)
+    window = getattr(a, "window", 1)
+    want_prob = getattr(a, "prob", False)
+    quantiles = PROB_QUANTILES if (want_prob and a.model == "tabpfn") else None
+    variants = []
     for yr in folds:
         test = df[df["harvest_year"] == yr]
-        train = df[df["harvest_year"] != yr]
+        train = df[train_rows(df["harvest_year"], [yr], window)]
         if len(test) < MIN_TEST_ROWS or train["harvest_year"].nunique() < 3:
             print(f"    {yr}: SKIPPED -- {len(test)} test row(s), "
                   f"{train['harvest_year'].nunique()} training year(s)")
             continue
 
-        if lab is not None:
+        if a.target == "tercile":
+            p, imp = fit_fold_tercile(train, test, feats, a, hidden)
+            if p is None:
+                print(f"    {yr}: SKIPPED -- one tercile class only in training")
+                continue
+            m = score_probabilistic(p)
+            per_fold.append({"scope": label, "test_year": yr,
+                             "n_train": int(len(train)), "n": int(len(p)),
+                             "n_units": int(p["unit"].nunique()), **m})
+            preds.append(p.assign(scope=label, test_year=yr))
+            print(f"    {yr}: n={len(p):>5}  rpss={m['rpss']:+.3f}  "
+                  f"bss_below={m['bss_below']:+.3f}  hss={m['hss']:+.3f}")
+        elif lab is not None:
             p, imp, major = fit_fold_direction(train, test, feats, lab,
                                                a.model, a.seed, hidden,
                                                a.mlp_alpha)
@@ -573,11 +917,18 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
                   f"bacc={m['bacc']:.3f}  hss={m['hss']:+.3f}  "
                   f"(null {m['acc_major']:.3f})")
         else:
-            p, imp = fit_fold(train, test, feats, a.model, a.target, a.seed,
-                              a.detrend, hidden, a.mlp_alpha, ref, ref_feature)
+            p, imp = fit_fold_any(train, test, feats, a, hidden, ref, ref_feature,
+                                  quantiles)
+            if want_prob:
+                p = add_probabilities(train, p, feats, a, hidden, ref, ref_feature)
+                variants = p.attrs.get("prob_variants", variants)
+            p = p.drop(columns=[c for c in p.columns if c.startswith("_q")])
             m = score(p)
             if ref is not None:
                 m.update(score_target(p))
+            m.update(prob_metrics(p, variants))
+            if "dress_rel_err" in p.attrs:
+                m["dress_rel_err"] = float(p.attrs["dress_rel_err"])
             # The selected penalty is a diagnostic in its own right: pinned at
             # the top of the grid means that fold's CV found no signal and the
             # model was shrunk to the mean on purpose.
@@ -596,6 +947,7 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
             print(f"    {yr}: n={m['n']:>5}  rmse={m['rmse']:>8,.0f}  "
                   f"skill={m['skill']:+.3f}  r_space={m['r_space']:+.3f}"
                   + (f"  t_skill={m['t_skill']:+.3f}" if ref is not None else "")
+                  + (f"  rpss={m['rpss']:+.3f}" if "rpss" in m else "")
                   + (f"  trees={m['n_trees']}" if "n_trees" in m else ""))
 
         if imp is not None and len(imp) == len(names):
@@ -605,7 +957,11 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
         raise SystemExit(f"[{label}] no fold produced predictions")
 
     allp = pd.concat(preds, ignore_index=True)
-    if lab is not None:
+    if a.target == "tercile":
+        overall = {"scope": label, "test_year": "ALL", "n_folds": len(per_fold),
+                   "n": int(len(allp)), "n_units": int(allp["unit"].nunique()),
+                   **score_probabilistic(allp)}
+    elif lab is not None:
         # Pooled over folds, the null is the overall observed base rate of the
         # class that was most often the training majority.
         major = pd.Series([f["major"] for f in per_fold]).mode()[0]
@@ -618,6 +974,7 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
                    "n_folds": len(per_fold), **score(allp)}
         if ref is not None:
             overall.update(score_target(allp))
+        overall.update(prob_metrics(allp, variants))
         if "alpha" in per_fold[0]:
             overall["alpha"] = float(np.median([f["alpha"] for f in per_fold]))
         if "n_trees" in per_fold[0]:
@@ -625,6 +982,7 @@ def run_scope(df: pd.DataFrame, feats: list[str], folds: list[int], label: str,
         # Mean of the per-fold spatial correlations: the pooled r_anom above
         # mixes the spatial and interannual parts, this one is purely spatial.
         overall["r_space_mean"] = float(np.nanmean([f["r_space"] for f in per_fold]))
+    allp.attrs["prob_variants"] = variants
 
     imp_df = pd.DataFrame(columns=["scope", "feature", "importance"])
     if imps:
@@ -642,7 +1000,7 @@ def main(argv=None):
     g = p.add_argument_group("what to read")
     g.add_argument("--aois", required=True, help="comma-separated, e.g. US,HU,ZM")
     g.add_argument("--source", default="era5",
-                   help="era5 | dcpp:<member> | dcpp:ens")
+                   help="era5 | dcpp:<member> | dcpp:ens | dcpp:members")
     g.add_argument("--forecast-year", type=int, default=None,
                    help="DCPP lead time; default 0 for era5, 1 for dcpp")
     g.add_argument("--slice-policy", choices=list(SLICE_POLICIES),
@@ -652,7 +1010,7 @@ def main(argv=None):
                         "run no newer than s = H - F, so more of it sits at lead 1). "
                         "Build the store with era5_features.py --slice-policy first.")
     g.add_argument("--crop", default="corn")
-    g.add_argument("--reduce", choices=["season", "blocks"], default="season",
+    g.add_argument("--reduce", choices=["season", "blocks", "dekads"], default="season",
                    help="whole-season aggregates, or season-relative windows")
     g.add_argument("--years", default="2002-2022", help="harvest years")
     g.add_argument("--add", default="", help=f"covariates: {','.join(COVARIATES)}")
@@ -677,7 +1035,8 @@ def main(argv=None):
                    help=f"regression: {', '.join(REGRESSORS)}; "
                         f"direction: {', '.join(CLASSIFIERS)}")
     g.add_argument("--target",
-                   choices=["yield", "anomaly", "direction", "delta", "zscore"],
+                   choices=["yield", "anomaly", "direction", "delta", "zscore",
+                            "tercile"],
                    default="yield",
                    help="'yield' predicts kg/ha. 'anomaly' subtracts each "
                         "unit's training-only baseline first, so the model "
@@ -686,7 +1045,29 @@ def main(argv=None):
                         "a prior year as up / flat / down. 'delta' predicts "
                         "the change from year t-k (kg/ha, or %% with --pct). "
                         "'zscore' predicts (y - mean)/sd of the --z-window "
-                        "years ending at t-k. See docs/yield-targets.md")
+                        "years ending at t-k. 'tercile' classifies below / "
+                        "near / above each unit's own detrended terciles "
+                        "(training years) with probabilistic output. See "
+                        "docs/yield-targets.md")
+    g.add_argument("--window", type=int, default=1,
+                   help="target = mean yield over this many consecutive harvest "
+                        "years starting at H (3 for a 3-year mean). Climate is "
+                        "the mean of those seasons, leads F..F+w-1 of ONE "
+                        "initialisation. Folds drop overlapping windows")
+    g.add_argument("--prob", action="store_true",
+                   help="regression: also issue tercile probabilities (raw "
+                        "member counts, dressed, tabpfn quantiles) and score "
+                        "them with RPSS / BSS / CRPS. On by default for "
+                        "dcpp:members")
+    g.add_argument("--dress-folds", type=int, default=None,
+                   help="inner year-folds used to size the dressing kernel "
+                        "(0 = no dressed probabilities). Costs this many extra "
+                        "fits per outer fold. Default 4, or 0 for tabpfn, whose "
+                        "own predictive quantiles already give probabilities")
+    g.add_argument("--member-train", choices=["separate", "pooled"],
+                   default="separate",
+                   help="dcpp:members: one model per member, or one model on "
+                        "all members' rows stacked")
     g.add_argument("--target-lags", default=None,
                    help="direction: how many years back the reference year "
                         "is; comma-separated fits one model per lag, e.g. "
@@ -743,7 +1124,24 @@ def main(argv=None):
         raise SystemExit("--slice-policy applies to a hindcast only; ERA5 is "
                          "observed and has no initialisation")
 
-    allowed = CLASSIFIERS if a.target == "direction" else REGRESSORS
+    is_members = kind == "dcpp" and member == "members"
+    if a.window < 1:
+        raise SystemExit("--window must be >= 1")
+    if a.window > 1 and a.target not in ("yield", "anomaly", "tercile"):
+        raise SystemExit(
+            f"--window {a.window} works with --target yield | anomaly | tercile; "
+            f"{a.target} compares against single prior years, which is a "
+            f"different question from a multi-year mean")
+    if is_members and a.target == "direction":
+        raise SystemExit("--source dcpp:members does not support --target "
+                         "direction; use tercile for a categorical ensemble")
+    if is_members or a.target == "tercile":
+        a.prob = a.target != "tercile"
+    if a.dress_folds is None:
+        a.dress_folds = 0 if a.model == "tabpfn" else 4
+    # The tercile task trains a classifier; the fold code reads target_fit.
+    a.target_fit = a.target
+    allowed = CLASSIFIERS if a.target in ("direction", "tercile") else REGRESSORS
     if a.model not in allowed:
         raise SystemExit(
             f"--model {a.model} cannot do --target {a.target}; "
@@ -825,6 +1223,10 @@ def main(argv=None):
     if a.target == "direction":
         tgt = (f"dir-lag{'-'.join(str(k) for k in tlags)}"
                f"-b{a.flat_band:g}".replace(".", "p"))
+    if a.window > 1:
+        tgt = f"{tgt}-w{a.window}"
+    if is_members:
+        tgt = f"{tgt}-mem{a.member_train[:3]}"
     run_id = "_".join(filter(None, [
         a.source.replace(":", "-"),
         lead_tag(a.forecast_year, a.slice_policy).rstrip("_") or "fy0",
@@ -849,7 +1251,21 @@ def main(argv=None):
     print(f"  harvest years : {years[0]}-{years[-1]}")
     if yshift:
         print(f"  yield shift   : " + ", ".join(f"{k} {v:+d}" for k, v in yshift.items()))
-    print(f"  split         : {'leave-one-year-out' if a.loo else f'hold out {a.test_year}'}")
+    print(f"  split         : {'leave-one-year-out' if a.loo else f'hold out {a.test_year}'}"
+          + (f", dropping training windows within {a.window - 1} yr" if a.window > 1 else ""))
+    if a.window > 1:
+        print(f"  window        : target = mean yield over H..H+{a.window - 1}; climate "
+              f"= mean of those seasons"
+              + (f", leads {a.forecast_year}..{a.forecast_year + a.window - 1} of "
+                 f"s = H - {a.forecast_year}" if kind == "dcpp" else ""))
+    if is_members:
+        print(f"  members       : every member kept; --member-train {a.member_train}; "
+              f"prediction = ensemble mean of member predictions")
+    if a.prob or a.target == "tercile":
+        print(f"  probabilistic : per-unit detrended terciles (training years); "
+              f"RPSS/BSS vs climatology"
+              + (f"; dressing from {a.dress_folds} inner year-folds"
+                 if a.prob and a.dress_folds > 1 else ""))
     if a.target == "direction":
         band = ("binary up/down" if a.flat_band == 0
                 else f"flat band +/-{a.flat_band:g} sd of each unit's "
@@ -875,7 +1291,7 @@ def main(argv=None):
                                  a.reduce, years, covs, a.phenology_lag,
                                  a.yield_lags, a.phenology_suffix,
                                  ref_lags=tlags, slice_policy=a.slice_policy,
-                                 yield_shift=yshift)
+                                 yield_shift=yshift, window=a.window)
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"\ncannot assemble the design matrix:\n{exc}")
 
@@ -923,6 +1339,7 @@ def main(argv=None):
                                label, a, lab, ref)
         preds.append(pr), folds_tbl.append(ft), imps.append(im)
 
+    variants = sorted({v for pr in preds for v in pr.attrs.get("prob_variants", [])})
     pred_df = pd.concat(preds, ignore_index=True)
     fold_df = pd.concat(folds_tbl, ignore_index=True)
     imp_df = pd.concat(imps, ignore_index=True)
@@ -933,7 +1350,22 @@ def main(argv=None):
                                                index=False)
     imp_df.to_csv(run_dir / "importances.csv", index=False)
 
-    if a.target == "direction":
+    if "p_below" in pred_df.columns:
+        rel = [reliability_table(pred_df).assign(variant="best")]
+        rel += [reliability_table(pred_df, v).assign(variant=v.rstrip("_"))
+                for v in variants]
+        pd.concat(rel, ignore_index=True).to_csv(run_dir / "reliability.csv",
+                                                 index=False)
+
+    if a.target == "tercile":
+        from probabilistic import rps, onehot
+        P = pred_df[[f"p_{c}" for c in TERCILE_CLASSES]].to_numpy(float)
+        pred_df["rps"] = rps(P, onehot(pred_df["y_cat"]))
+        unit = (pred_df.groupby(["scope", "aoi", "adm2_id"])
+                .agg(n=("rps", "size"), rps=("rps", "mean"))
+                .assign(rpss=lambda d: 1 - d.rps / (2 / 9))
+                .reset_index().sort_values("rpss", ascending=False))
+    elif a.target == "direction":
         unit = (pred_df.groupby(["scope", "aoi", "adm2_id"])
                 .agg(n=("correct", "size"), acc=("correct", "mean"),
                      mean_delta=("delta", "mean"), mean_band=("band", "mean"))
@@ -957,7 +1389,10 @@ def main(argv=None):
             "covariates": covs, "phenology_lag": a.phenology_lag if phen else None,
             "yield_min_lag": max(1, a.forecast_year) if "yield_history" in covs else None,
             "yield_shift": yshift,
-            "model": a.model, "target": a.target,
+            "model": a.model, "target": a.target, "window": a.window,
+            "member_train": a.member_train if is_members else None,
+            "prob": bool(a.prob), "prob_variants": variants,
+            "dress_folds": a.dress_folds if a.prob else None,
             "detrend": bool(a.detrend), "seed": a.seed,
             "target_lags": tlags, "flat_band": a.flat_band,
             "ref_target": ({"kind": ref.kind, "end": ref.end,
@@ -970,7 +1405,10 @@ def main(argv=None):
             "overall": fold_df[fold_df.test_year == "ALL"].to_dict("records")}
     (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2, default=str))
 
-    if a.target == "direction":
+    if a.target == "tercile":
+        cols = ["scope", "n", "n_units", "n_folds", "rpss", "bss_below", "bss_above",
+                "auc_below", "auc_above", "acc", "hss"]
+    elif a.target == "direction":
         cols = ["scope", "n", "n_units", "n_folds", "acc", "acc_major", "skill",
                 "bacc", "hss", "f1_macro", "alpha"] + \
                [c for c in fold_df.columns if c.startswith(("n_down", "n_flat",
@@ -984,6 +1422,9 @@ def main(argv=None):
         if ref is not None:
             cols += ["t_rmse", "t_rmse_clim", "t_skill", "t_skill_zero",
                      "t_skill_clim_vs_zero", "t_r"]
+        cols += ["rpss", "bss_below", "auc_below", "auc_below_pred", "crpss"] + \
+            [f"{v}{k}" for v in variants for k in ("rpss", "crpss")] + \
+            ["spread_skill"]
     cols = [c for c in cols if c in fold_df.columns]
     summary = fold_df[fold_df.test_year == "ALL"][cols].copy()
     for c in ("n", "n_units", "n_folds"):

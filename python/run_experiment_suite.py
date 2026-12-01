@@ -57,6 +57,30 @@ single-threaded. So run two tmux sessions rather than one wide pool:
 
 Both write the same ledger ({out}/_suite/jobs/*.json); give them disjoint
 --models and they never collide.
+
+GRID v2 (--grid v2): ENSEMBLES, PROBABILITIES, WINDOWS, TABPFN
+
+    arms       era5 | fy1 fy2 fy3 (ensemble-mean INPUTS, as above)
+               | fy1m fy2m fy3m   (dcpp:members, one model per member, the
+                                   forecast = mean of member OUTPUTS)
+    targets    anomaly_p  anomaly + tercile probabilities (--prob)
+               tercile    below / near / above classifier, probabilistic
+               mean3      anomaly of the 3-year mean H..H+2 (--window 3),
+                          era5 / fy1 / fy1m only: leads 1-3 are on disk,
+                          a fy2 window would need leads 2-4.
+    models     ridge, tabpfn (regression); logreg, tabpfn (tercile).
+               xgb is opt-in (--models): with members and dressing it is
+               ~50 fits per fold.
+
+    The comparison the member arms exist for is fyNm vs fyN on matched rows:
+    average-the-inputs vs average-the-outputs, scored by r2_anom AND rpss.
+    TabPFN needs `pip install "tabpfn>=6.4,<7"` in the same env; it is pinned
+    to the open v2 weights in models.TabPFNModel.
+
+    python python/run_experiment_suite.py --grid v2 --share $S            # plan
+    python python/run_experiment_suite.py --grid v2 --share $S --preflight
+    python python/run_experiment_suite.py --grid v2 --share $S --go
+    python python/run_experiment_suite.py --grid v2 --share $S --collect
 """
 
 from __future__ import annotations
@@ -93,6 +117,13 @@ ARMS = {
     "fy1": {"source": "dcpp:ens", "fy": 1, "policy": "newest-run"},
     "fy2": {"source": "dcpp:ens", "fy": 2, "policy": "fixed-init"},
     "fy3": {"source": "dcpp:ens", "fy": 3, "policy": "newest-run"},
+    # Per-member ensembles: same stores, members kept apart (grid v2).
+    "fy1m": {"source": "dcpp:members", "fy": 1, "policy": "newest-run",
+             "member_train": "separate"},
+    "fy2m": {"source": "dcpp:members", "fy": 2, "policy": "fixed-init",
+             "member_train": "separate"},
+    "fy3m": {"source": "dcpp:members", "fy": 3, "policy": "newest-run",
+             "member_train": "separate"},
 }
 
 # Months from the 1 Nov initialisation to median sowing, per lead
@@ -117,10 +148,29 @@ TARGETS = {
     "delta5":    ["--target", "delta", "--target-lags", "5", "--pct"],
     "z5":        ["--target", "zscore", "--z-window", "5", "--target-lags", "3"],
     "direction": ["--target", "direction", "--target-lags", "3,5"],
+    # grid v2
+    "anomaly_p": ["--target", "anomaly", "--prob"],
+    "tercile":   ["--target", "tercile"],
+    "mean3":     ["--target", "anomaly", "--window", "3", "--prob"],
 }
-REG_MODELS = ["rf", "gbm", "xgb", "ridge", "enet"]
+REG_MODELS = ["rf", "gbm", "xgb", "ridge", "enet", "tabpfn"]
 # ridge / enet are least-squares only; logreg is the linear classifier.
-DIR_MODELS = ["rf", "gbm", "xgb", "logreg"]
+DIR_MODELS = ["rf", "gbm", "xgb", "logreg", "tabpfn"]
+CLASSIFY_TARGETS = {"direction", "tercile"}
+
+# Each grid's defaults; every one can still be overridden on the command line.
+GRIDS = {
+    "agu2026": {"arms": ["era5", "fy1", "fy2", "fy3"],
+                "covs": ["clim", "ndvi"],
+                "targets": ["yield", "anomaly", "delta5", "z5", "direction"],
+                "models": ["rf", "gbm", "xgb", "ridge", "enet", "logreg"]},
+    "v2": {"arms": ["era5", "fy1", "fy1m", "fy2", "fy2m", "fy3", "fy3m"],
+           "covs": ["clim"],
+           "targets": ["anomaly_p", "tercile", "mean3"],
+           "models": ["ridge", "logreg", "tabpfn"]},
+}
+# mean3 reads leads F..F+2 of one initialisation; only leads 1-3 are built.
+WINDOW_ARMS = {"era5", "fy1", "fy1m"}
 
 YIELD_SHIFT = {"BR": -1}
 
@@ -146,11 +196,14 @@ def arm_args(arm: str) -> list[str]:
     out = ["--source", a["source"], "--forecast-year", str(a["fy"])]
     if a["policy"]:
         out += ["--slice-policy", a["policy"]]
+    if a.get("member_train"):
+        out += ["--member-train", a["member_train"]]
     return out
 
 
 def job_argv(j: Job, a) -> list[str]:
-    argv = [a.python, str(RUNNER), "--aois", j.aoi, *arm_args(j.arm),
+    py = a.tabpfn_python if j.model == "tabpfn" else a.python
+    argv = [py, str(RUNNER), "--aois", j.aoi, *arm_args(j.arm),
             *TARGETS[j.target], "--model", j.model, *COVSETS[j.cov],
             "--detrend", "--loo", "--years", a.years,
             "--share", str(a.share), "--out-dir", str(a.out),
@@ -170,9 +223,13 @@ def build_jobs(a) -> list[Job]:
     for aoi in a.aois:
         for cov in a.covs:
             for tgt in a.targets:
-                models = DIR_MODELS if tgt == "direction" else REG_MODELS
+                models = DIR_MODELS if tgt in CLASSIFY_TARGETS else REG_MODELS
                 for m in [m for m in models if m in a.models]:
                     for arm in a.arms:
+                        if tgt == "mean3" and arm not in WINDOW_ARMS:
+                            continue
+                        if tgt == "direction" and arm.endswith("m"):
+                            continue
                         jobs.append(Job(aoi, arm, cov, tgt, m))
     return jobs
 
@@ -238,10 +295,14 @@ def headline(entry: dict) -> str:
     except Exception:
         return ""
     r = m.iloc[0]
-    if "hss" in m.columns:
+    if "hss" in m.columns and "skill" not in m.columns and "rpss" not in m.columns:
         return "  ".join(f"{s}: hss={x.hss:+.3f}" for s, x in
                          m.set_index("scope").iterrows())
+    if "skill" not in m.columns:                           # tercile
+        return f"rpss={r['rpss']:+.3f}  bss_below={r['bss_below']:+.3f}"
     out = f"r2_anom={1 - (1 - r['skill']) ** 2:+.3f}  r_anom={r['r_anom']:+.3f}"
+    if "rpss" in m.columns:
+        out += f"  rpss={r['rpss']:+.3f}"
     return out
 
 
@@ -251,6 +312,8 @@ def harvest_note(arm: str) -> str:
     a = ARMS[arm]
     if a["fy"] == 0:
         return "ERA5 season of H"
+    if a.get("member_train"):
+        return f"as fy{a['fy']}, members kept apart ({a['member_train']})"
     F = a["fy"]
     if a["policy"] == "newest-run" and F == 1:
         return "fy1_s{H-2} + fy1_s{H-1} + fy2_s{H-1}  (needs H >= 2002)"
@@ -268,7 +331,12 @@ def plan(a, jobs: list[Job]) -> None:
     print(f"  covariates : {', '.join(a.covs)}")
     print(f"  targets    : {', '.join(a.targets)}")
     print(f"  models     : regression {', '.join(m for m in REG_MODELS if m in a.models)}"
-          f"; direction {', '.join(m for m in DIR_MODELS if m in a.models)}")
+          f"; classify {', '.join(m for m in DIR_MODELS if m in a.models)}")
+    if "tabpfn" in a.models:
+        r = subprocess.run([a.tabpfn_python, "-c", "import tabpfn; print(tabpfn.__version__)"],
+                           capture_output=True, text=True)
+        print(f"  tabpfn     : " + (f"{r.stdout.strip()} in {a.tabpfn_python}" if r.returncode == 0
+               else f'NOT IMPORTABLE in {a.tabpfn_python} -- pip install "tabpfn>=6.4,<7"'))
     print(f"  years      : harvest {a.years}, leave-one-year-out, detrended baseline")
     print(f"  out        : {a.out}")
     print("\n  arm    source     slices for harvest year H")
@@ -318,6 +386,14 @@ def preflight(a) -> None:
                         years, covs, 1, 3, None, (), False,
                         x["policy"] or "fixed-init",
                         {aoi: YIELD_SHIFT[aoi]} if aoi in YIELD_SHIFT else None)
+                    if "mean3" in a.targets and arm in WINDOW_ARMS:
+                        dw, _, _ = build(
+                            roots, [aoi], x["source"], "corn", x["fy"], "season",
+                            years, covs, 1, 3, None, (), False,
+                            x["policy"] or "fixed-init",
+                            {aoi: YIELD_SHIFT[aoi]} if aoi in YIELD_SHIFT else None,
+                            window=3)
+                        rec["mean3_rows"] = len(dw)
                     k = set(zip(df.adm2_id.astype(str), df.harvest_year))
                     keys[(aoi, cov, arm)] = k
                     yrs = sorted(df.harvest_year.unique())
@@ -394,6 +470,25 @@ def dir_metrics(d: pd.DataFrame) -> dict:
     return out
 
 
+PROB_KEYS = ("rpss", "bss_below", "bss_above", "auc_below", "auc_below_pred", "crpss",
+             "raw_rpss", "dressed_rpss", "q_rpss", "spread_skill")
+
+
+def prob_metrics(d: pd.DataFrame) -> dict:
+    from probabilistic import score_probabilistic, spread_skill
+    if "p_below" not in d.columns or "y_cat" not in d.columns:
+        return {}
+    d = d[d["y_cat"].notna()]
+    out = score_probabilistic(d)
+    for v in ("raw_", "dressed_", "q_"):
+        if f"{v}p_below" in d.columns:
+            out.update(score_probabilistic(d, v))
+    out.update(spread_skill(d))
+    out = {k: v for k, v in out.items() if k.endswith(PROB_KEYS) or k in PROB_KEYS
+           or k.endswith("_crps") or k in ("hss", "acc")}
+    return {"n": int(len(d)), **out}
+
+
 def collect(a) -> None:
     led = ledger_dir(a)
     entries = [json.loads(p.read_text()) for p in sorted((led / "jobs").glob("*.json"))]
@@ -428,7 +523,12 @@ def collect(a) -> None:
             k = pd.MultiIndex.from_frame(d[key])
             common = k if common is None else common.intersection(k)
         arms_matched = ",".join(x for x in ARMS if x in preds)
-        fn = dir_metrics if is_dir else reg_metrics
+        if is_dir:
+            fn = dir_metrics
+        elif tgt == "tercile":
+            fn = prob_metrics
+        else:
+            fn = lambda d: {**reg_metrics(d), **prob_metrics(d)}  # noqa: E731
         for arm, d in preds.items():
             n_own = len(d)
             d = d[pd.MultiIndex.from_frame(d[key]).isin(common)]
@@ -447,7 +547,9 @@ def collect(a) -> None:
                     by_year.append({**t, "harvest_year": int(yr), **fn(dy)})
                 for u, du in dl.groupby("adm2_id"):
                     if len(du) >= 5:
-                        by_unit.append({**t, "adm2_id": u, **fn(du),
+                        by_unit.append({**t, "adm2_id": u,
+                                        **(reg_metrics(du) if not is_dir and tgt != "tercile"
+                                           else fn(du)),
                                         "mean_yield": float(du["yield"].mean()
                                                             if is_dir else du["y_true"].mean())})
         print(f"  {aoi} {cov} {tgt} {model}: {len(common):,} matched rows "
@@ -457,7 +559,7 @@ def collect(a) -> None:
     # The research question: the fraction of ERA5's skill each lead keeps.
     grp = ["aoi", "cov", "target", "model", "ref_lag"]
     ref = O[O.arm == "era5"].copy()
-    ref_cols = [c for c in ("r2_anom", "r_anom", "hss") if c in O.columns]
+    ref_cols = [c for c in ("r2_anom", "r_anom", "hss", "rpss") if c in O.columns]
     ref = ref[grp + ref_cols].rename(columns={c: f"{c}_era5" for c in ref_cols})
     O = O.merge(ref, on=grp, how="left") if not ref.empty else O
     if "r_anom_era5" in O.columns:
@@ -469,13 +571,20 @@ def collect(a) -> None:
     pd.DataFrame(by_unit).to_csv(cdir / "by_unit.csv.gz", index=False)
     print(f"\nwrote overall.csv ({len(O)}), by_year.csv ({len(by_year)}), "
           f"by_unit.csv.gz ({len(by_unit)}) to {cdir}")
-    reg = O[O.target != "direction"]
+    reg = O[~O.target.isin(CLASSIFY_TARGETS) & O["r2_anom"].notna()] \
+        if "r2_anom" in O.columns else O.iloc[:0]
     if not reg.empty:
         piv = reg.pivot_table(index=["aoi", "cov"], columns="arm",
                               values="r2_anom", aggfunc="max")
         piv = piv[[x for x in ARMS if x in piv.columns]]
         print("\nbest r2_anom over targets x models, matched rows "
               "(an optimistic summary -- pick one target/model to report):")
+        print(piv.to_string(float_format=lambda v: f"{v:+.3f}"))
+    if "rpss" in O.columns and O["rpss"].notna().any():
+        piv = O.pivot_table(index=["aoi", "target"], columns="arm",
+                            values="rpss", aggfunc="max")
+        piv = piv[[x for x in ARMS if x in piv.columns]]
+        print("\nbest rpss (tercile probabilities vs climatology) over models:")
         print(piv.to_string(float_format=lambda v: f"{v:+.3f}"))
 
 
@@ -493,18 +602,23 @@ def main(argv=None) -> int:
     from compare_dcpp_era5 import DEFAULT_SHARE
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--suite", default="agu2026", help="name; sets the output folder")
+    p.add_argument("--grid", choices=list(GRIDS), default="agu2026",
+                   help="which default arms/covs/targets/models to use")
+    p.add_argument("--suite", default=None,
+                   help="name; sets the output folder (default: the grid name)")
+    p.add_argument("--tabpfn-python", default=None,
+                   help="interpreter for tabpfn jobs (default: --python)")
     p.add_argument("--share", default=DEFAULT_SHARE)
     p.add_argument("--out", default=None, help="default {share}/experiments/{suite}")
     p.add_argument("--era5-root"), p.add_argument("--dcpp-root")
     p.add_argument("--targets-root")
     p.add_argument("--aois", default=",".join(AOIS))
-    p.add_argument("--arms", default=",".join(ARMS))
+    p.add_argument("--arms", default=None)
     p.add_argument("--arm-policy", default="",
                    help="override a DCPP arm's slice policy, e.g. fy3=fixed-init")
-    p.add_argument("--covs", default=",".join(COVSETS))
-    p.add_argument("--targets", default=",".join(TARGETS))
-    p.add_argument("--models", default=",".join(dict.fromkeys(REG_MODELS + DIR_MODELS)))
+    p.add_argument("--covs", default=None)
+    p.add_argument("--targets", default=None)
+    p.add_argument("--models", default=None)
     p.add_argument("--years", default=YEARS, help="harvest years")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--python", default=sys.executable)
@@ -520,6 +634,13 @@ def main(argv=None) -> int:
     mode.add_argument("--collect", action="store_true")
     a = p.parse_args(argv)
 
+    grid = GRIDS[a.grid]
+    a.suite = a.suite or a.grid
+    a.tabpfn_python = a.tabpfn_python or a.python
+    a.arms = a.arms or ",".join(grid["arms"])
+    a.covs = a.covs or ",".join(grid["covs"])
+    a.targets = a.targets or ",".join(grid["targets"])
+    a.models = a.models or ",".join(grid["models"])
     a.aois = _csv(a.aois, list(MONTHS_TO_SOWING), "AOI")
     a.arms = _csv(a.arms, list(ARMS), "arm")
     a.covs = _csv(a.covs, list(COVSETS), "covariate set")
