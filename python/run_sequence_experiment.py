@@ -15,6 +15,20 @@ response learned in one region transfers to another.
                       held-out one with an "unknown region" embedding. Years
                       are held out too, in --year-blocks blocks, so the test
                       AOI-year is never in training in any form.
+              loao-last
+                      the operational version of loao: for each AOI, forecast
+                      only its LATEST harvest year H (or its last --last-n
+                      years, one fold each) from a model trained on the OTHER
+                      AOIs using only years < H -- what a forecaster issuing
+                      for H would actually have. The held-out AOI contributes
+                      its climate climatology and its own yield history
+                      (years < H) to the baseline, never a training row.
+    arch      gru     the sequence model (default)
+              ridge   GroupedRidgeCV on the same normalised dekads, flattened
+              tabpfn  TabPFN v2 on the same flattened dekads
+              Same folds, inputs, target and probability code, so the
+              architectures differ in nothing else. ridge/tabpfn get no AOI
+              information (they are region-agnostic by construction).
     target    z = (y - trend_u(t)) / sd_u   per unit, training years only
 
 Run in the torch env (ag-deeplearning on the Mac):
@@ -245,28 +259,63 @@ def predict(net, X, M, A, device, batch=4096):
     return np.concatenate(out) if out else np.array([])
 
 
+def fit_tabular(a, Xn, z, w, is_fit, is_val, is_test, years):
+    """ridge / tabpfn on the flattened normalised dekads, same rows as the GRU.
+
+    AOI balance by resampling with the same 1/n_aoi weights the GRU's sampler
+    uses: Brazil's 4,704 units would otherwise be most of every fit. TabPFN's
+    context is capped at 10k rows, so it gets a balanced 10k draw.
+    """
+    from models import YieldModel
+    flat = Xn.reshape(len(Xn), -1)
+    rng = np.random.default_rng(a.seed)
+    idx = np.flatnonzero(is_fit)
+    n = min(len(idx), 10_000 if a.arch == "tabpfn" else a.tabular_rows)
+    p = w[idx] / w[idx].sum() if a.balance else None
+    pick = rng.choice(idx, n, replace=a.balance, p=p)
+    model = YieldModel(a.arch, random_state=a.seed)
+    model.fit(flat[pick], z[pick], groups=years[pick])
+    zv = np.asarray(model.predict(flat[is_val]), float)
+    zt = np.asarray(model.predict(flat[is_test]), float)
+    return zv, zt, [{"val_mse": float(np.mean((z[is_val] - zv) ** 2)),
+                     "epochs": 0, "alpha": getattr(model, "alpha_", None)}]
+
+
 # ================================ folds ================================
 
-def make_folds(df, split: str, year_blocks: int, seed: int):
-    """[(held_aois or None, held_years)] -- None means test every AOI."""
+def make_folds(df, split: str, year_blocks: int, seed: int, last_n: int = 1):
+    """[(held_aois or None, held_years, year_max)].
+
+    held_aois None means test every AOI. year_max, when set, restricts
+    TRAINING to harvest years < year_max (loao-last: nothing from the
+    forecast year or after, in any AOI).
+    """
     years = np.array(sorted(df["harvest_year"].unique()))
     if split == "loyo":
-        return [(None, [int(y)]) for y in years]
+        return [(None, [int(y)], None) for y in years]
+    if split == "loao-last":
+        out = []
+        for aoi, g in df.groupby("aoi", sort=True):
+            for h in sorted(g["harvest_year"].unique())[-last_n:]:
+                out.append(([aoi], [int(h)], int(h)))
+        return out
     rng = np.random.default_rng(seed)
     blocks = np.array_split(rng.permutation(years), max(1, year_blocks))
-    return [([aoi], sorted(int(y) for y in b))
+    return [([aoi], sorted(int(y) for y in b), None)
             for aoi in sorted(df["aoi"].unique()) for b in blocks]
 
 
-def run_fold(df, X, M, aoi_idx, held_aois, held_years, a, device):
+def run_fold(df, X, M, aoi_idx, held_aois, held_years, a, device, year_max=None):
     years = set(df["harvest_year"].unique())
     train_years = sorted(years - set(held_years))
+    if year_max is not None:
+        train_years = [y for y in train_years if y < year_max]
     is_test = df["harvest_year"].isin(held_years).to_numpy().copy()
     in_held_aoi = (df["aoi"].isin(held_aois).to_numpy() if held_aois
                    else np.zeros(len(df), bool))
     if held_aois:
         is_test &= in_held_aoi
-    is_train = ~df["harvest_year"].isin(held_years).to_numpy() & ~in_held_aoi
+    is_train = df["harvest_year"].isin(train_years).to_numpy() & ~in_held_aoi
 
     Xn = normalise(X, M, df, train_years, a.input_norm)
     z, c, s, lab = fit_target(df, train_years, a.detrend)
@@ -290,7 +339,11 @@ def run_fold(df, X, M, aoi_idx, held_aois, held_years, a, device):
     if held_aois:
         A_test[:] = len(a.aoi_list)            # unknown region
     preds_te, preds_va, info = [], [], []
-    for k in range(a.n_seeds):
+    if a.arch != "gru":
+        zv, zt, info = fit_tabular(a, Xn, z, w, is_fit, is_val, is_test,
+                                   df["harvest_year"].to_numpy())
+        preds_te, preds_va = [zt], [zv]
+    for k in range(a.n_seeds if a.arch == "gru" else 0):
         net, vl, n_ep = train_one(Xn[is_fit], M[is_fit], aoi_idx[is_fit], z[is_fit],
                                   w[is_fit], Xn[is_val], M[is_val], aoi_idx[is_val],
                                   z[is_val], len(a.aoi_list), a, a.seed + k, device)
@@ -400,12 +453,18 @@ def main(argv=None):
     g.add_argument("--targets-root")
 
     g = p.add_argument_group("split")
-    g.add_argument("--split", choices=["loyo", "loao"], default="loyo")
+    g.add_argument("--split", choices=["loyo", "loao", "loao-last"], default="loyo")
+    g.add_argument("--last-n", type=int, default=1,
+                   help="loao-last: forecast each AOI's last N harvest years, one "
+                        "fold each, training on years before that harvest")
     g.add_argument("--year-blocks", type=int, default=4,
                    help="loao: years are also held out, in this many blocks")
     g.add_argument("--no-detrend", dest="detrend", action="store_false")
 
     g = p.add_argument_group("model")
+    g.add_argument("--arch", choices=["gru", "ridge", "tabpfn"], default="gru")
+    g.add_argument("--tabular-rows", type=int, default=60_000,
+                   help="ridge: AOI-balanced rows drawn per fit")
     g.add_argument("--input-norm", choices=["anom", "raw", "both"], default="anom")
     g.add_argument("--hidden", type=int, default=32)
     g.add_argument("--emb-dim", type=int, default=4)
@@ -436,8 +495,8 @@ def main(argv=None):
     if a.forecast_year is None:
         a.forecast_year = 0 if kind == "era5" else 1
     a.aoi_list = [x.strip() for x in a.aois.split(",") if x.strip()]
-    if a.split == "loao" and len(a.aoi_list) < 2:
-        raise SystemExit("--split loao needs at least two AOIs")
+    if a.split.startswith("loao") and len(a.aoi_list) < 2:
+        raise SystemExit(f"--split {a.split} needs at least two AOIs")
     years = parse_years(a.years)
     yshift = {}
     for tok in filter(None, (x.strip() for x in a.yield_shift.split(","))):
@@ -450,7 +509,8 @@ def main(argv=None):
     run_id = "_".join(filter(None, [
         "seq", a.source.replace(":", "-"),
         lead_tag(a.forecast_year, a.slice_policy).rstrip("_") or "fy0",
-        a.split, a.input_norm,
+        a.split + (f"{a.last_n}" if a.split == "loao-last" and a.last_n > 1 else ""),
+        a.arch, a.input_norm,
         "-".join(a.aoi_list) if len(a.aoi_list) <= 4 else f"{len(a.aoi_list)}aois",
         a.tag, stamp]))
     out_root = Path(a.out_dir) if a.out_dir else roots.share / "experiments"
@@ -466,10 +526,16 @@ def main(argv=None):
           f"{', channels ' + a.channels if a.channels else ''}")
     print(f"  split    : {a.split}"
           + (f" (held-out AOI x {a.year_blocks} year blocks, unknown-region "
-             f"embedding)" if a.split == "loao" else ""))
-    print(f"  model    : GRU {a.hidden} + AOI embedding {a.emb_dim} "
-          f"(dropout {a.emb_drop}), {a.n_seeds} seed(s)/fold, "
-          f"{'AOI-balanced' if a.balance else 'unbalanced'}")
+             f"embedding)" if a.split == "loao" else "")
+          + (f" (each AOI's last {a.last_n} harvest year(s), trained on the other "
+             f"AOIs' years before it)" if a.split == "loao-last" else ""))
+    if a.arch == "gru":
+        print(f"  model    : GRU {a.hidden} + AOI embedding {a.emb_dim} "
+              f"(dropout {a.emb_drop}), {a.n_seeds} seed(s)/fold, "
+              f"{'AOI-balanced' if a.balance else 'unbalanced'}")
+    else:
+        print(f"  model    : {a.arch} on flattened dekads, no AOI information, "
+              f"{'AOI-balanced' if a.balance else 'unbalanced'} resampling")
     print(f"  years    : harvest {years[0]}-{years[-1]}")
     print(f"  out      : {run_dir}")
     if not a.go:
@@ -493,13 +559,13 @@ def main(argv=None):
           f"median length {int(np.median(M.sum(1)))} dekads")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    folds = make_folds(df, a.split, a.year_blocks, a.seed)
+    folds = make_folds(df, a.split, a.year_blocks, a.seed, a.last_n)
     print(f"\n{len(folds)} fold(s)")
     preds, fold_rows, variants = [], [], []
     t0 = time.time()
-    for i, (held_aois, held_years) in enumerate(folds, 1):
+    for i, (held_aois, held_years, year_max) in enumerate(folds, 1):
         te, lab, sigma_z, info = run_fold(df, X, M, aoi_idx, held_aois, held_years,
-                                          a, a.device)
+                                          a, a.device, year_max)
         if te.empty:
             continue
         fp = finish_fold(te, lab, sigma_z)
