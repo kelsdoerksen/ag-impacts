@@ -134,7 +134,42 @@ def metric_ci(d: pd.DataFrame, what: str) -> tuple[float, float, float]:
     return float(point), float(lo), float(hi)
 
 
+TARGET_ANOM = ("Target: detrended yield anomaly (each district's yield minus its own "
+               "linear trend, fit on training years).")
+SPLIT = "One ridge model per AOI, leave-one-year-out, harvest 2003-2022."
+ZERO = "0 = forecasting the trend; > 0 = better than the trend."
+SUBTITLE = {
+    "fig0_two_links": "x: DCPP FY1 ensemble mean vs ERA5, interannual correlation of season "
+                      "EDD, precipitation and VPD (mean).  y: ridge R² of the detrended yield "
+                      "anomaly with ERA5 weather (the perfect-forecast ceiling).",
+    "fig1_skill_heatmap": f"{TARGET_ANOM} {SPLIT} {ZERO}",
+    "fig2_lead_decay": f"{TARGET_ANOM} {SPLIT} Bars: 90% CI, bootstrap over years.",
+    "fig3_inputs_vs_outputs": f"{TARGET_ANOM} Ridge per AOI, leave-one-year-out. {ZERO}",
+    "fig4_member_spread": "Probability of each tercile (below / near / above the district's "
+                          "own trend), from 10 per-member ridge models. RPSS: 0 = climatology "
+                          "(1/3 each).",
+    "fig5_tabpfn_vs_ridge": f"{TARGET_ANOM} Same folds for both models.",
+    "fig6_mean3_vs_annual": "Targets: detrended anomaly of one season's yield vs of the mean "
+                            "yield over 3 consecutive seasons. Ridge, leave-one-year-out "
+                            "(3-yr: overlapping windows dropped from training).",
+    "fig7_reliability": "Below-normal = below the district's lower tercile about its own "
+                        "trend. Ridge on the detrended anomaly, pooled over AOIs.",
+    "fig8_global_model": "Target: detrended yield anomaly, as a z-score per district. "
+                         "Global models: inputs are 10-day climate anomalies from sowing; "
+                         "trained only on OTHER AOIs and on years before the forecast year.",
+}
+
+
+def subtitle(fig, name):
+    if name in SUBTITLE:
+        import textwrap
+        w = max(60, int(fig.get_figwidth() * 11))
+        fig.text(0.01, -0.01, textwrap.fill(SUBTITLE[name], w), ha="left", va="top",
+                 fontsize=10, color=INK2, transform=fig.transFigure)
+
+
 def save(fig, out: Path, name: str):
+    subtitle(fig, name)
     out.mkdir(parents=True, exist_ok=True)
     fig.savefig(out / f"{name}.png")
     fig.savefig(out / f"{name}.svg")
@@ -181,7 +216,8 @@ def fig_heatmap(T, out):
             ax.axvline(3.5, color="white", lw=3)
     cb = fig.colorbar(im, ax=axes, shrink=0.8, pad=0.02)
     cb.set_label("skill (0 = per-unit climatology)")
-    fig.suptitle("Maize yield skill: observed weather (ERA5) vs EC-Earth3 decadal hindcasts",
+    fig.suptitle("Skill predicting detrended maize yield anomalies: observed weather (ERA5) "
+                 "vs EC-Earth3 decadal hindcasts",
                  x=0.06, ha="left", y=1.02, fontsize=14)
     save(fig, out, "fig1_skill_heatmap")
 
@@ -409,6 +445,52 @@ def fig_global(share, L, out):
     return G
 
 
+def fig_two_links(share, R, out):
+    """Forecast fidelity (DCPP vs ERA5 weather) against yield sensitivity (ERA5 R²)."""
+    rows = []
+    for aoi in sorted(set(R.aoi)):
+        f = sorted(glob.glob(str(share / "comparisons" / aoi / "dcpp_era5_corr_fy1n_season_*.csv")))
+        if not f:
+            continue
+        d = pd.read_csv(f[-1])
+        d = d[d.member.astype(str) == "ENSMEAN"].set_index("feature")
+        drivers = [x for x in ("edd", "pr", "vpd") if x in d.index]
+        e = R[(R.aoi == aoi) & (R.arm == "era5")]
+        if e.empty or not drivers:
+            continue
+        rows.append({"aoi": aoi, "fidelity": float(d.loc[drivers, "r_anom"].mean()),
+                     "era5_r2": float(e.r2_anom.iloc[0]),
+                     "fy1_r2": float(R[(R.aoi == aoi) & (R.arm == "fy1")].r2_anom.iloc[0])
+                     if not R[(R.aoi == aoi) & (R.arm == "fy1")].empty else np.nan})
+    T = pd.DataFrame(rows)
+    if T.empty:
+        return None
+    fig, ax = plt.subplots(figsize=(7.5, 6))
+    ax.axhline(0, color=INK2, lw=1), ax.axvline(0, color=INK2, lw=1)
+    ax.scatter(T.fidelity, T.era5_r2, s=90, color=BLUE, edgecolor="white", lw=1.5, zorder=3)
+    # Nudge labels of near-coincident points apart (SN and ML sit together).
+    placed = []
+    for _, r in T.sort_values("fidelity").iterrows():
+        dy = 4
+        for (fx, fy) in placed:
+            if abs(fx - r.fidelity) < 0.04 and abs(fy - r.era5_r2) < 0.03:
+                dy -= 18
+        placed.append((r.fidelity, r.era5_r2))
+        ax.annotate(r.aoi, (r.fidelity, r.era5_r2), xytext=(7, dy),
+                    textcoords="offset points", fontsize=12, color=INK)
+    x0, x1 = min(-0.1, T.fidelity.min() - 0.05), max(0.6, T.fidelity.max() + 0.05)
+    y1 = max(0.65, T.era5_r2.max() + 0.05)
+    ax.set_xlim(x0, x1), ax.set_ylim(-0.05, y1)
+    ax.fill_between([0.3, x1], 0.15, y1, color=BLUE, alpha=0.06, lw=0)
+    ax.text(x1 - 0.01, y1 - 0.02, "where a DCPP yield\nforecast could work\n(empty)",
+            ha="right", va="top", fontsize=11, color=INK2)
+    ax.set_xlabel("does DCPP reproduce the season's weather?\n(DCPP vs ERA5 correlation)")
+    ax.set_ylabel("does the weather drive yield?\n(ERA5 yield R² anomaly)")
+    ax.set_title("A decadal yield forecast needs both links", loc="left")
+    save(fig, out, "fig0_two_links")
+    return T
+
+
 # ------------------------------------------------------------------ main
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
@@ -457,6 +539,9 @@ def main(argv=None):
 
     R = tables.get(("anomaly_p", "ridge"))
     if R is not None:
+        T0 = fig_two_links(share, R, out)
+        if T0 is not None:
+            T0.to_csv(out / "table_two_links.csv", index=False)
         fig_heatmap(R, out)
         fig_lead_decay(R.rename(columns={"r2_anom_lo": "lo", "r2_anom_hi": "hi"}), out)
         fig_inputs_outputs(R, out)
