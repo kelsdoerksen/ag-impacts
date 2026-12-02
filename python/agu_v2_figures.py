@@ -424,7 +424,7 @@ def fig_global(share, L, out):
     archs = [a for a in ["gru", "ridge", "tabpfn"] if a in set(G.arch)]
     series = [("own-AOI ridge", "own-AOI ridge (trained on this AOI, LOYO)", "D", ORANGE)] + \
         [(a, f"global {a.upper() if a != 'tabpfn' else 'TabPFN'} (AOI never seen)", mk, c)
-         for a, mk, c in zip(archs, ["o", "s", "^"], [BLUE, AQUA, INK2])][:2]
+         for a, mk, c in zip(archs, ["o", "s", "^"], [BLUE, AQUA, INK2])]
     order = (G[G.who == "own"].set_index("aoi").r2_anom.sort_values(ascending=False).index)
     fig, ax = plt.subplots(figsize=(8, 0.5 * len(order) + 1.8))
     y = np.arange(len(order))
@@ -440,7 +440,7 @@ def fig_global(share, L, out):
     ax.set_xlim(max(ax.get_xlim()[0], -0.6), ax.get_xlim()[1])
     ax.set_title("Transfer: a model that never saw the AOI vs one trained on it",
                  loc="left")
-    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.1), fontsize=10, ncol=1)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=10, ncol=1)
     save(fig, out, "fig8_global_model")
     return G
 
