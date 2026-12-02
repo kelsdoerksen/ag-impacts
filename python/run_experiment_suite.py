@@ -153,9 +153,9 @@ TARGETS = {
     "tercile":   ["--target", "tercile"],
     "mean3":     ["--target", "anomaly", "--window", "3", "--prob"],
 }
-REG_MODELS = ["rf", "gbm", "xgb", "ridge", "enet", "tabpfn"]
+REG_MODELS = ["rf", "gbm", "xgb", "ridge", "enet", "mlp", "tabpfn"]
 # ridge / enet are least-squares only; logreg is the linear classifier.
-DIR_MODELS = ["rf", "gbm", "xgb", "logreg", "tabpfn"]
+DIR_MODELS = ["rf", "gbm", "xgb", "mlp", "logreg", "tabpfn"]
 CLASSIFY_TARGETS = {"direction", "tercile"}
 
 # Each grid's defaults; every one can still be overridden on the command line.
@@ -210,6 +210,9 @@ def job_argv(j: Job, a) -> list[str]:
             "--tag", f"{a.suite}-{j.cov}", "--seed", str(a.seed), "--go"]
     if j.aoi in YIELD_SHIFT:
         argv += ["--yield-shift", f"{j.aoi}={YIELD_SHIFT[j.aoi]}"]
+    for m_, extra in a.runner_args.items():
+        if m_ == j.model or m_ == "*":
+            argv += extra
     for flag in ("era5_root", "dcpp_root", "targets_root"):
         if getattr(a, flag):
             argv += [f"--{flag.replace('_', '-')}", getattr(a, flag)]
@@ -651,6 +654,11 @@ def main(argv=None) -> int:
     p.add_argument("--skip-failed", action="store_true",
                    help="do not retry jobs that failed on an earlier invocation")
     p.add_argument("--max-jobs", type=int, default=0, help="stop after this many")
+    p.add_argument("--runner-args", action="append", default=[], metavar="MODEL=ARGS",
+                   help="extra run_yield_experiment.py arguments for one model's jobs, "
+                        "e.g. --runner-args 'mlp=--mlp-alpha 1' --runner-args "
+                        "'*=--dress-folds 2'. Not part of the job key: keep them the same "
+                        "across invocations of one suite")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--go", action="store_true")
@@ -664,6 +672,13 @@ def main(argv=None) -> int:
     a.covs = a.covs or ",".join(grid["covs"])
     a.targets = a.targets or ",".join(grid["targets"])
     a.models = a.models or ",".join(grid["models"])
+    ra = {}
+    for tok in a.runner_args:
+        m_, _, rest = tok.partition("=")
+        if not rest:
+            raise SystemExit(f"--runner-args wants MODEL=ARGS, got {tok!r}")
+        ra.setdefault(m_.strip(), []).extend(rest.split())
+    a.runner_args = ra
     a.aois = _csv(a.aois, list(MONTHS_TO_SOWING), "AOI")
     a.arms = _csv(a.arms, list(ARMS), "arm")
     a.covs = _csv(a.covs, list(COVSETS), "covariate set")
