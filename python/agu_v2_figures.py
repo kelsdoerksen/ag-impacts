@@ -438,8 +438,8 @@ def fig_global(share, L, out):
     ax.invert_yaxis()
     ax.set_xlabel("R² anomaly on each AOI's last 3 years with full coverage")
     ax.set_xlim(max(ax.get_xlim()[0], -0.6), ax.get_xlim()[1])
-    ax.set_title("Transfer: a model that never saw the AOI vs one trained on it",
-                 loc="left")
+    ax.set_title("Transfer with OBSERVED weather (ERA5): a model that never saw the "
+                 "AOI vs one trained on it", loc="left")
     ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=10, ncol=1)
     save(fig, out, "fig8_global_model")
     return G
@@ -559,3 +559,350 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+
+
+# ------------------------------------------------------------------ global detail
+GLOBAL_STYLE = {"own-AOI ridge": ("D", ORANGE), "gru": ("o", BLUE),
+                "ridge": ("s", AQUA), "tabpfn": ("^", INK2)}
+GLOBAL_LABEL = {"own-AOI ridge": "own-AOI ridge (LOYO)", "gru": "global GRU",
+                "ridge": "global ridge", "tabpfn": "global TabPFN"}
+
+
+def _global_rows(share, L):
+    """Per (AOI, year, model): SSE, SSE_clim, RPS, RPS_clim on matched rows."""
+    runs = sorted(d for d in glob.glob(str(share / "experiments" / "seq_era5_*loao-last*"))
+                  if (Path(d) / "metrics_overall.csv").exists())
+    out = []
+    for rd in runs:
+        arch = json.load(open(Path(rd) / "run_meta.json")).get("arch", "gru")
+        g = pd.read_csv(Path(rd) / "predictions.csv", dtype={"adm2_id": str})
+        for aoi, ga in g.groupby("aoi"):
+            r = L[(L.aoi == aoi) & (L.target == "anomaly_p") & (L.model == "ridge") & (L.arm == "era5")]
+            if r.empty:
+                continue
+            own = pd.read_csv(r.iloc[0].run_dir / "predictions.csv", dtype={"adm2_id": str})
+            m = ga.merge(own, on=["adm2_id", "harvest_year"], suffixes=("_g", "_o"))
+            if len(m) < 5:
+                continue
+            for who, sfx in ((arch, "_g"), ("own-AOI ridge", "_o")):
+                O = onehot(m[f"y_cat{sfx}"].fillna("near"))
+                P = m[[f"p_{c}{sfx}" for c in TERCILE_CLASSES]].to_numpy(float)
+                d = pd.DataFrame({
+                    "aoi": aoi, "who": who, "harvest_year": m.harvest_year,
+                    "sse": (m[f"y_true{sfx}"] - m[f"y_pred{sfx}"]) ** 2,
+                    "ssc": (m[f"y_true{sfx}"] - m[f"y_clim{sfx}"]) ** 2,
+                    "rps": rps(P, O), "rpsc": rps(np.full_like(P, 1 / 3), O),
+                    "obs": m[f"y_true{sfx}"] - m[f"y_clim{sfx}"],
+                    "pred": m[f"y_pred{sfx}"] - m[f"y_clim{sfx}"]})
+                out.append(d)
+    if not out:
+        return None
+    D = pd.concat(out, ignore_index=True)
+    # own-AOI rows appear once per global run; keep one copy
+    return D.drop_duplicates(["aoi", "who", "harvest_year", "obs", "pred"])
+
+
+def fig_global_by_year(D, out):
+    """R² anomaly per AOI and test year, every model: is it one lucky year?"""
+    Y = (D.groupby(["aoi", "who", "harvest_year"])[["sse", "ssc"]].sum()
+         .assign(r2=lambda d: 1 - d.sse / d.ssc).reset_index())
+    aois = list(Y[Y.who == "own-AOI ridge"].groupby("aoi").r2.mean()
+                .sort_values(ascending=False).index)
+    cols = 4
+    rows = int(np.ceil(len(aois) / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(3.4 * cols, 2.8 * rows), sharey=True)
+    for ax, aoi in zip(np.ravel(axes), aois):
+        s = Y[Y.aoi == aoi]
+        yrs = sorted(s.harvest_year.unique())
+        ax.axhline(0, color=INK2, lw=1)
+        for k, (who, (mk, c)) in enumerate(GLOBAL_STYLE.items()):
+            w = s[s.who == who].set_index("harvest_year").reindex(yrs)
+            ax.plot(np.arange(len(yrs)) + (k - 1.5) * 0.12, w.r2.clip(-1, 1), mk,
+                    ms=7, color=c, label=GLOBAL_LABEL[who])
+        ax.set_xticks(range(len(yrs)), yrs)
+        ax.set_ylim(-1.05, 1.0)
+        ax.set_title(aoi, loc="left")
+    for ax in np.ravel(axes)[len(aois):]:
+        ax.set_visible(False)
+    for ax in np.ravel(axes)[::cols]:
+        ax.set_ylabel("R² anomaly (clipped at -1)")
+    h, l = np.ravel(axes)[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="upper center", ncol=4, bbox_to_anchor=(0.5, 1.03))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    save(fig, out, "fig9_global_by_year")
+
+
+def fig_global_prob(D, out):
+    """RPSS and year-mean anomaly tracking, global vs own-AOI."""
+    order = list(D[D.who == "own-AOI ridge"].groupby("aoi").apply(
+        lambda d: 1 - d.sse.sum() / d.ssc.sum()).sort_values(ascending=False).index)
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(13, 0.5 * len(order) + 2),
+                                  gridspec_kw={"width_ratios": [1, 1]}, sharey=True)
+    y = np.arange(len(order))
+    off = np.linspace(-0.27, 0.27, len(GLOBAL_STYLE))
+    for (who, (mk, c)), o in zip(GLOBAL_STYLE.items(), off):
+        vals, lo, hi, rs = [], [], [], []
+        for aoi in order:
+            d = D[(D.aoi == aoi) & (D.who == who)]
+            if d.empty:
+                vals.append(np.nan), lo.append(np.nan), hi.append(np.nan), rs.append(np.nan)
+                continue
+            pt, l_, h_ = metric_ci(d, "rpss")
+            vals.append(pt), lo.append(l_), hi.append(h_)
+            ym = d.groupby("harvest_year")[["obs", "pred"]].mean()
+            # sign agreement of the year's mean anomaly: the national-shock call
+            rs.append(float((np.sign(ym.obs) == np.sign(ym.pred)).mean()))
+        vals, lo, hi = map(np.asarray, (vals, lo, hi))
+        ax.errorbar(vals, y + o, xerr=[vals - lo, hi - vals], fmt=mk, ms=7, color=c,
+                    elinewidth=1.5, label=GLOBAL_LABEL[who])
+        ax2.plot(rs, y + o, mk, ms=8, color=c)
+    ax.axvline(0, color=INK2, lw=1)
+    ax.set_xlim(max(ax.get_xlim()[0], -0.6), ax.get_xlim()[1])
+    ax.set_yticks(y, order)
+    ax.invert_yaxis()
+    ax.set_xlabel("RPSS, tercile probabilities (0 = climatology)")
+    ax.set_title("Probabilistic skill on the held-out AOI", loc="left")
+    ax2.axvline(0.5, color=INK2, lw=1, ls="--")
+    ax2.set_xlim(-0.05, 1.05)
+    ax2.set_xlabel("share of test years with the AOI-mean anomaly sign right")
+    ax2.set_title("Did it call the national good / bad year?", loc="left")
+    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.12), ncol=4, fontsize=10)
+    fig.tight_layout()
+    save(fig, out, "fig10_global_probabilistic")
+
+
+SUBTITLE.update({
+    "fig9_global_by_year": "R² anomaly in each held-out test year. Global models never saw "
+                           "the AOI and only years before the test year; own-AOI ridge is "
+                           "the AOI's leave-one-year-out model scored on the same rows.",
+    "fig10_global_probabilistic": "Left: RPSS with 90% CI over years. Right: in how many of "
+                                  "the test years the predicted AOI-mean anomaly had the right "
+                                  "sign (3 years per AOI: read as 0, 1/3, 2/3, 1). Each model "
+                                  "scored against its own training-years terciles.",
+})
+
+
+def global_detail(share, out):
+    L = ledger(share)
+    D = _global_rows(share, L)
+    if D is None:
+        print("no finished global runs")
+        return
+    fig_global_by_year(D, out)
+    fig_global_prob(D, out)
+
+
+# ------------------------------------------------------------------ maps
+MAP_CRS = "+proj=eqearth +lon_0=-20"
+MAP_BOX = (-130, -40, 50, 55)          # lon/lat: Americas, Europe, Africa
+
+
+def _background(share, cache: Path):
+    """Every cy-bench country, dissolved and simplified: grey context."""
+    import geopandas as gpd
+    if cache.exists():
+        return gpd.read_file(cache)
+    parts = []
+    for shp in sorted((share / "cy-bench" / "polygons").glob("*/*.shp")):
+        g = gpd.read_file(shp)
+        if g.crs is None:
+            g = g.set_crs("EPSG:4326")
+        g = g.to_crs("EPSG:4326")
+        # Some cy-bench shapefiles (AU) hold self-intersecting rings; repair
+        # before simplifying, or the dissolve raises a TopologyException.
+        g["geometry"] = g.geometry.make_valid().simplify(0.05, preserve_topology=True)
+        g = g[~g.geometry.is_empty & g.geometry.notna()]
+        try:
+            geom = g.union_all().buffer(0)
+        except Exception:
+            geom = g.geometry.buffer(0).union_all()
+        parts.append(gpd.GeoDataFrame({"aoi": [shp.parent.name]},
+                                      geometry=[geom], crs="EPSG:4326"))
+    bg = pd.concat(parts, ignore_index=True)
+    bg.to_file(cache, driver="GPKG")
+    return bg
+
+
+def _unit_polys(share, aoi, ids, cache_dir: Path):
+    import geopandas as gpd
+    cache = cache_dir / f"units_{aoi}.gpkg"
+    if cache.exists():
+        g = gpd.read_file(cache)
+    else:
+        g = gpd.read_file(share / "cy-bench" / "polygons" / aoi / f"{aoi}.shp")
+        if g.crs is None:
+            g = g.set_crs("EPSG:4326")
+        idc = "adm_id" if "adm_id" in g.columns else g.columns[0]
+        g = g.rename(columns={idc: "adm_id"})[["adm_id", "geometry"]].to_crs("EPSG:4326")
+        g["geometry"] = g.geometry.simplify(0.01, preserve_topology=True)
+        g.to_file(cache, driver="GPKG")
+    return g[g.adm_id.isin(ids)]
+
+
+def unit_skill(d: pd.DataFrame) -> pd.Series:
+    """Per-district R² anomaly over its years: 1 - SSE / SSE_trend."""
+    s = d.groupby("adm2_id")[["sse", "ssc"]].sum()
+    return (1 - s.sse / s.ssc).where(s.ssc > 0)
+
+
+def fig_maps(share, L, out, arms=("era5", "fy1", "fy1m"), model="ridge",
+             target="anomaly_p", name="fig11_map_era5_vs_dcpp"):
+    import geopandas as gpd
+    cache = out / "_map_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    bg = _background(share, cache / "background.gpkg").to_crs(MAP_CRS)
+    layers = {a: [] for a in arms}
+    for aoi in sorted(set(L.aoi)):
+        g = load_group(L, aoi, target, model, list(arms))
+        if not all(a in g for a in arms):
+            continue
+        sk = {a: unit_skill(g[a]) for a in arms}
+        poly = _unit_polys(share, aoi, set(sk[arms[0]].index), cache)
+        for a in arms:
+            layers[a].append(poly.assign(skill=poly.adm_id.map(sk[a])))
+    box = gpd.GeoSeries.from_xy([MAP_BOX[0], MAP_BOX[2]], [MAP_BOX[1], MAP_BOX[3]],
+                                crs="EPSG:4326").to_crs(MAP_CRS).total_bounds
+    fig, axes = plt.subplots(1, len(arms), figsize=(6.2 * len(arms), 6.0))
+    for ax, a in zip(np.atleast_1d(axes), arms):
+        bg.plot(ax=ax, color="#ececec", edgecolor="#cfcfcf", lw=0.3)
+        if layers[a]:
+            u = pd.concat(layers[a], ignore_index=True).to_crs(MAP_CRS)
+            u.plot(ax=ax, column="skill", cmap=DIVERGING, vmin=-0.5, vmax=0.5,
+                   lw=0, missing_kwds={"color": "#bdbdbd"})
+        ax.set_xlim(box[0], box[2]), ax.set_ylim(box[1], box[3])
+        ax.set_axis_off()
+        lab = {"era5": "ERA5 (observed weather)", "fy1": "DCPP FY1, ensemble-mean features",
+               "fy1m": "DCPP FY1, 10 per-member models", "fy2": "DCPP FY2",
+               "fy3": "DCPP FY3"}.get(a, a)
+        ax.set_title(lab, loc="left")
+    sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.5, 0.5))
+    cb = fig.colorbar(sm, ax=axes, orientation="horizontal", fraction=0.05, pad=0.02,
+                      shrink=0.5)
+    cb.set_label("district R² anomaly (0 = trend; blue = climate adds skill; clipped ±0.5)")
+    fig.suptitle("Where does climate predict maize yield anomalies? Observed weather vs "
+                 "decadal hindcast", x=0.02, ha="left", y=1.0, fontsize=14)
+    save(fig, out, name)
+
+
+SUBTITLE.update({
+    "fig11_map_era5_vs_dcpp": "Each district coloured by its own R² of the detrended yield "
+                              "anomaly over its 13-20 test years (ridge, one model per "
+                              "country, leave-one-year-out, same rows in every panel). Grey: "
+                              "no yield data or not in this study.",
+})
+
+
+REGIONS = {"North America": ["US"], "South America": ["AR", "BR"],
+           "Europe": ["FR", "HU", "RO"], "Africa": ["SN", "ML", "BF", "ET", "ZM"]}
+
+
+def fig_maps_regional(share, L, out, arms=("era5", "fy1", "fy1m"), model="ridge",
+                      target="anomaly_p", name="fig11_map_era5_vs_dcpp"):
+    """Rows = regions (each on its own equal-area projection), columns = sources."""
+    import geopandas as gpd
+    from report_dcpp_era5 import local_equal_area
+    cache = out / "_map_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    bg = _background(share, cache / "background.gpkg")
+    lab = {"era5": "ERA5 (observed weather)", "fy1": "DCPP FY1, ensemble mean",
+           "fy1m": "DCPP FY1, per-member models", "fy2": "DCPP FY2", "fy3": "DCPP FY3"}
+    rows = []
+    for region, aois in REGIONS.items():
+        layers = {a: [] for a in arms}
+        for aoi in aois:
+            g = load_group(L, aoi, target, model, list(arms))
+            if not all(a in g for a in arms):
+                continue
+            sk = {a: unit_skill(g[a]) for a in arms}
+            poly = _unit_polys(share, aoi, set(sk[arms[0]].index), cache)
+            for a in arms:
+                layers[a].append(poly.assign(skill=poly.adm_id.map(sk[a])))
+        if layers[arms[0]]:
+            rows.append((region, layers))
+    if not rows:
+        return
+    fig, axes = plt.subplots(len(rows), len(arms), figsize=(4.6 * len(arms), 3.9 * len(rows)))
+    axes = np.atleast_2d(axes)
+    for (region, layers), axr in zip(rows, axes):
+        u0 = pd.concat(layers[arms[0]], ignore_index=True)
+        # Extent from the districts' centroids (1-99th pct), so an overseas
+        # territory cannot set the frame.
+        c = u0.geometry.representative_point()
+        lon0, lon1 = np.percentile(c.x, [1, 99])
+        lat0, lat1 = np.percentile(c.y, [1, 99])
+        pad = 0.08 * max(lon1 - lon0, lat1 - lat0, 2)
+        crs = local_equal_area((lon0, lat0, lon1, lat1))
+        frame = gpd.GeoSeries.from_xy([lon0 - pad, lon1 + pad, lon0 - pad, lon1 + pad],
+                                      [lat0 - pad, lat0 - pad, lat1 + pad, lat1 + pad],
+                                      crs="EPSG:4326").to_crs(crs).total_bounds
+        bgr = bg.cx[lon0 - 3 * pad:lon1 + 3 * pad, lat0 - 3 * pad:lat1 + 3 * pad].to_crs(crs)
+        for ax, a in zip(axr, arms):
+            bgr.plot(ax=ax, color="#ececec", edgecolor="#c9c9c9", lw=0.4)
+            u = pd.concat(layers[a], ignore_index=True).to_crs(crs)
+            u.plot(ax=ax, column="skill", cmap=DIVERGING, vmin=-0.5, vmax=0.5, lw=0,
+                   missing_kwds={"color": "#bdbdbd"})
+            ax.set_xlim(frame[0], frame[2]), ax.set_ylim(frame[1], frame[3])
+            ax.set_axis_off()
+            if region == rows[0][0]:
+                ax.set_title(lab.get(a, a), loc="left", fontsize=13)
+        axr[0].text(-0.04, 0.5, region, transform=axr[0].transAxes, rotation=90,
+                    ha="right", va="center", fontsize=13)
+    sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.5, 0.5))
+    cb = fig.colorbar(sm, ax=axes, orientation="horizontal", fraction=0.025, pad=0.02,
+                      shrink=0.5)
+    cb.set_label("district R² anomaly  (0 = trend only; blue = climate adds skill; clipped ±0.5)")
+    fig.suptitle("Where does climate predict maize yield anomalies? Observed weather vs "
+                 "decadal hindcast", x=0.02, ha="left", y=0.995, fontsize=15)
+    save(fig, out, name)
+
+
+def fig_maps_per_aoi(share, L, out, arms=("era5", "fy1", "fy1m"), model="ridge",
+                     target="anomaly_p", aois=None):
+    """One figure per AOI: the same districts, one panel per climate source."""
+    from report_dcpp_era5 import local_equal_area, view_extent
+    cache = out / "_map_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    lab = {"era5": "ERA5\n(observed weather)", "fy1": "DCPP FY1\n(ensemble mean)",
+           "fy1m": "DCPP FY1\n(10 per-member models)", "fy2": "DCPP FY2\n(ensemble mean)",
+           "fy3": "DCPP FY3\n(ensemble mean)"}
+    done = []
+    for aoi in (aois or sorted(set(L.aoi))):
+        g = load_group(L, aoi, target, model, list(arms))
+        have = [a for a in arms if a in g]
+        if len(have) < 2:
+            print(f"  {aoi}: skipped, only {have} finished")
+            continue
+        sk = {a: unit_skill(g[a]) for a in have}
+        poly = _unit_polys(share, aoi, set(sk[have[0]].index), cache)
+        crs = local_equal_area(poly.total_bounds)
+        poly = poly.to_crs(crs)
+        box, n_out = view_extent(poly)                 # MAD-trims FR/US overseas units
+        px, py = 0.04 * (box[2] - box[0]), 0.04 * (box[3] - box[1])
+        box = (box[0] - px, box[1] - py, box[2] + px, box[3] + py)
+        ny = len(g[have[0]].harvest_year.unique())
+        w, h = box[2] - box[0], box[3] - box[1]
+        panel_w = 4.2
+        panel_h = max(2.6, min(5.5, panel_w * h / max(w, 1e-9)))
+        fig, axes = plt.subplots(1, len(have), figsize=(panel_w * len(have), panel_h + 1.4))
+        for ax, a in zip(np.atleast_1d(axes), have):
+            p = poly.assign(skill=poly.adm_id.map(sk[a]))
+            p.plot(ax=ax, column="skill", cmap=DIVERGING, vmin=-0.5, vmax=0.5,
+                   edgecolor="white", lw=0.15, missing_kwds={"color": "#d9d9d9"})
+            ax.set_xlim(box[0], box[2]), ax.set_ylim(box[1], box[3])
+            ax.set_axis_off()
+            r2 = metric_ci(g[a], "r2_anom")[0]
+            ax.set_title(f"{lab.get(a, a)}\nAOI R² anomaly {r2:+.2f}", loc="left", fontsize=12)
+        sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.5, 0.5))
+        cb = fig.colorbar(sm, ax=axes, orientation="horizontal", fraction=0.05, pad=0.03,
+                          shrink=0.6)
+        cb.set_label("district R² anomaly (0 = trend only; blue = climate adds skill)")
+        fig.suptitle(f"{aoi}: skill predicting detrended maize yield anomalies",
+                     x=0.02, ha="left", y=1.02, fontsize=14)
+        SUBTITLE[f"fig12_map_{aoi}"] = (
+            f"Each district's R² of its detrended yield anomaly over {ny} test years. Ridge, "
+            f"one model for {aoi}, leave-one-year-out; same districts and years in every "
+            f"panel. Values clipped at ±0.5; grey = no prediction."
+            + (f" {n_out} overseas/remote unit(s) outside the frame." if n_out else ""))
+        save(fig, out, f"fig12_map_{aoi}")
+        done.append(aoi)
+    return done
