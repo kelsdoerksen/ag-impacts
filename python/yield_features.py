@@ -17,6 +17,20 @@ SOURCES
                         dcpp:r1i4p1f1.
     dcpp:ens            the ensemble mean of every member found on disk,
                         averaged FEATURE BY FEATURE after stage 3.
+    dcpp:members        every member, NOT averaged: one row per (unit, year,
+                        member), with a `member` column. For per-member
+                        models and the ensemble of their predictions. Same
+                        complete-membership restriction as dcpp:ens, so the
+                        two cover exactly the same unit-years.
+
+THREE-SEASON WINDOWS (window=3)
+
+The target becomes the mean yield over harvest years H, H+1, H+2, keyed on
+the window START H. Climate is the mean of each feature over the three
+seasons, and for a hindcast all three come from ONE initialisation: leads
+F, F+1, F+2 of s = H - F. That is what a decadal forecast issued on 1 Nov
+(H - F) actually contains. Leads >= 2 are policy-blind in content, so their
+store is taken under whichever tag exists (fy2_ or fy2n_).
 
 Why the ensemble mean is taken here and not earlier: averaging the members'
 daily fields first and then computing GDD would average away the tails that a
@@ -75,6 +89,7 @@ CY_CROP_NAMES = {"corn": "maize"}
 META_COLS = (
     "adm2_id", "adm2", "adm1", "harvest_year", "hindcast_start",
     "forecast_year", "target_year", "season_start", "season_end", "n_blocks",
+    "season_days", "dekads_before", "member",
 )
 
 # Prior-season phenology from cy-bench. Mirrors data_loader.PHENOLOGY_CHANNELS.
@@ -84,6 +99,9 @@ PHENOLOGY = {
     "soil_moisture": {"stem": "soilmoisture", "cols": ["ssm", "rsm"]},
 }
 COVARIATES = list(PHENOLOGY) + ["yield_history"]
+
+# aggregate_dekads() names its columns "{feature}_dNN", NN from 00.
+DEKAD_COL = re.compile(r"^(?P<base>.+)_d(?P<k>\d{2})$")
 
 
 # ============================== where things live ==============================
@@ -126,7 +144,7 @@ class Roots:
 
 
 def parse_source(source: str) -> tuple[str, str | None]:
-    """'era5' | 'dcpp:r1i4p1f1' | 'dcpp:ens' -> (kind, member).
+    """'era5' | 'dcpp:r1i4p1f1' | 'dcpp:ens' | 'dcpp:members' -> (kind, member).
 
     'dcpp' alone is rejected: with several members on disk there is no sensible
     default, and silently taking the first would make two runs with identical
@@ -151,8 +169,8 @@ def features_dir(roots: Roots, aoi: str, kind: str, member: str) -> Path:
 
 
 def members_for(roots: Roots, aoi: str, member: str) -> list[str]:
-    """Expand 'ens' to every member with a stage-1 tree for this AOI."""
-    if member != "ens":
+    """Expand 'ens' / 'members' to every member with a stage-1 tree for this AOI."""
+    if member not in ("ens", "members"):
         return [member]
     found = discover_members(roots.dcpp, aoi)
     if not found:
@@ -173,7 +191,7 @@ def season_files(fdir: Path, aoi: str, crop: str, forecast_year: int,
     with era5_features.py --season SOS:EOS instead of a crop calendar.
     """
     fy = lead_tag(forecast_year, slice_policy)
-    kind = "blocks" if reduce == "blocks" else "season"
+    kind = reduce if reduce in ("blocks", "dekads") else "season"
     tags = [crop] + ([CY_CROP_NAMES[crop]] if crop in CY_CROP_NAMES else []) + ["fixed"]
     for tag in tags:
         hits = sorted((fdir / "features_admin2").glob(
@@ -192,7 +210,7 @@ def _read_store(fdir: Path, aoi: str, crop: str, forecast_year: int,
     paths, tag = season_files(fdir, aoi, crop, forecast_year, reduce, slice_policy)
     if not paths:
         fy = lead_tag(forecast_year, slice_policy)
-        kind = "blocks" if reduce == "blocks" else "season"
+        kind = reduce if reduce in ("blocks", "dekads") else "season"
         listing = sorted(p.name for p in (fdir / "features_admin2").glob("*.parquet")) \
             if (fdir / "features_admin2").is_dir() else []
         raise FileNotFoundError(
@@ -264,7 +282,17 @@ def load_climate(roots: Roots, aoi: str, source: str, crop: str,
     both = pd.concat(frames, ignore_index=True)
     feats = [c for c in feature_columns(both) if c != "_member"]
 
-    if len(mems) == 1:
+    if member == "members":
+        key = ["adm2_id", "harvest_year"]
+        n = both.groupby(key)["_member"].nunique()
+        complete = set(n[n == len(mems)].index)
+        dropped = len(n) - len(complete)
+        out = both[both.set_index(key).index.isin(complete)] \
+            .rename(columns={"_member": "member"}).reset_index(drop=True)
+        if dropped and verbose:
+            print(f"  [{aoi}] dropped {dropped:,} unit-year(s) not present in all "
+                  f"{len(mems)} member(s)")
+    elif len(mems) == 1:
         out = both.drop(columns="_member")
     else:
         key = ["adm2_id", "harvest_year"]
@@ -286,10 +314,88 @@ def load_climate(roots: Roots, aoi: str, source: str, crop: str,
     if verbose:
         print(f"  [{aoi}] dcpp {lead_tag(forecast_year, slice_policy).rstrip('_')} "
               f"({len(mems)} member(s)"
-              f"{': mean' if len(mems) > 1 else f': {mems[0]}'}): {len(out):,} rows, "
+              f"{': long' if member == 'members' else ': mean' if len(mems) > 1 else f': {mems[0]}'}): {len(out):,} rows, "
               f"{len(feats)} feature(s), harvest years "
               f"{out.harvest_year.min()}-{out.harvest_year.max()}")
     return out, feats, info
+
+
+def _store_policy(roots: Roots, aoi: str, source: str, crop: str, lead: int,
+                  reduce: str, preferred: str) -> str:
+    """The slice policy whose store exists at this lead.
+
+    From lead 2 the two policies read the same files (newest-run only changes
+    the pre-season window at F = 1), so a store built under either tag is the
+    same numbers. At lead 1 they differ and the preferred one is required.
+    """
+    if lead < 2:
+        return preferred
+    kind, member = parse_source(source)
+    fdir = features_dir(roots, aoi, kind, members_for(roots, aoi, member)[0])
+    for pol in (preferred, *[x for x in SLICE_POLICIES if x != preferred]):
+        if season_files(fdir, aoi, crop, lead, reduce, pol)[0]:
+            return pol
+    return preferred
+
+
+def load_climate_window(roots: Roots, aoi: str, source: str, crop: str,
+                        forecast_year: int, window: int, reduce: str = "season",
+                        years=None, verbose: bool = True,
+                        slice_policy: str = DEFAULT_SLICE_POLICY
+                        ) -> tuple[pd.DataFrame, list[str], dict]:
+    """Climate averaged over `window` consecutive seasons, keyed on the first.
+
+    Season H + k is read at lead F + k (F = 0 throughout for ERA5), so for a
+    hindcast every season of the window comes from the initialisation
+    s = H - F. Only windows with all `window` seasons present are kept.
+    """
+    kind, _ = parse_source(source)
+    parts, feats, info = [], None, None
+    for k in range(window):
+        lead = forecast_year + k if kind == "dcpp" else 0
+        pol = _store_policy(roots, aoi, source, crop, lead, reduce, slice_policy) \
+            if kind == "dcpp" else DEFAULT_SLICE_POLICY
+        d, f, inf = load_climate(roots, aoi, source, crop, lead, reduce, None,
+                                 verbose, pol)
+        d = d.assign(harvest_year=d["harvest_year"] - k)
+        feats = f if feats is None else [c for c in feats if c in f]
+        info = info or {**inf, "window_policies": []}
+        info["window_policies"].append(f"lead{lead}:{pol}")
+        parts.append(d)
+    key = ["adm2_id", "harvest_year"] + (["member"] if "member" in parts[0] else [])
+    stacked = pd.concat([p[key + [c for c in ("adm2", "adm1") if c in p] + feats]
+                         for p in parts], ignore_index=True)
+    n = stacked.groupby(key)[feats[0]].transform("size")
+    stacked = stacked[n == window]
+    out = (stacked.groupby(key, as_index=False)
+           .agg({**{c: "mean" for c in feats},
+                 **{c: "first" for c in ("adm2", "adm1") if c in stacked}}))
+    if years is not None:
+        ys = set(years)
+        out = out[[all(h + k in ys for k in range(window))
+                   for h in out["harvest_year"]]]
+    if verbose:
+        print(f"  [{aoi}] {window}-season window: {len(out):,} rows, start years "
+              f"{out.harvest_year.min()}-{out.harvest_year.max()} "
+              f"({', '.join(info['window_policies'])})")
+    return out.reset_index(drop=True), feats, {**info, "window": window}
+
+
+def window_yield(y: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Mean yield over harvest years H .. H+window-1, keyed on H.
+
+    Every year of the window must be observed. A mean over two of three years
+    is a different quantity with a different variance, and mixing them would
+    put the missing-data pattern into the target.
+    """
+    src = y.set_index(["adm2_id", "harvest_year"])["yield"]
+    out = y[["adm2_id", "harvest_year"]].copy()
+    vals = np.column_stack([
+        src.reindex(pd.MultiIndex.from_arrays(
+            [out["adm2_id"], out["harvest_year"] + k])).to_numpy()
+        for k in range(window)])
+    out["yield"] = vals.mean(axis=1)            # NaN if any year missing
+    return out.dropna(subset=["yield"]).reset_index(drop=True)
 
 
 # ============================== targets and covariates ==============================
@@ -437,19 +543,28 @@ def build_aoi(roots: Roots, aoi: str, source: str, crop: str, forecast_year: int
               phenology_lag: int = 1, n_yield_lags: int = 3,
               phenology_suffix: str | None = None, ref_lags=(),
               verbose: bool = True, slice_policy: str = DEFAULT_SLICE_POLICY,
-              yield_shift: int = 0) -> tuple[pd.DataFrame, list[str], dict]:
+              yield_shift: int = 0, window: int = 1
+              ) -> tuple[pd.DataFrame, list[str], dict]:
     """One AOI's design matrix: climate + yield + requested covariates.
 
     `ref_lags` additionally attaches yref{k} columns for the direction target.
     They are returned on the frame but never in the feature list.
     """
-    clim, feats, info = load_climate(roots, aoi, source, crop, forecast_year,
-                                     reduce, years, verbose, slice_policy)
+    if window > 1:
+        clim, feats, info = load_climate_window(roots, aoi, source, crop,
+                                                forecast_year, window, reduce,
+                                                years, verbose, slice_policy)
+    else:
+        clim, feats, info = load_climate(roots, aoi, source, crop, forecast_year,
+                                         reduce, years, verbose, slice_policy)
     y = load_yield(roots, aoi, crop, yield_shift)
+    # Lags, references and history are always ANNUAL yields; only the target
+    # becomes the window mean.
+    y_target = window_yield(y, window) if window > 1 else y
 
     keep = ["adm2_id", "harvest_year"] + \
-        [c for c in ("adm2", "adm1") if c in clim.columns] + feats
-    df = clim[keep].merge(y, on=["adm2_id", "harvest_year"], how="inner")
+        [c for c in ("adm2", "adm1", "member") if c in clim.columns] + feats
+    df = clim[keep].merge(y_target, on=["adm2_id", "harvest_year"], how="inner")
     if df.empty:
         cu, yu = set(clim.adm2_id.unique()), set(y.adm2_id.unique())
         raise ValueError(
@@ -489,11 +604,23 @@ def build_aoi(roots: Roots, aoi: str, source: str, crop: str, forecast_year: int
                   f"{len(df):,} rows (dropped {before - len(df):,} without coverage)")
 
     before = len(df)
-    df = df.dropna(subset=cols + ["yield"])
+    # Dekad sequences are ragged by design: NaN after each unit's harvest is
+    # padding, not a missing value. Require the pre-sowing dekads and sowing
+    # dekad (_d00 .. _d{before}); everything later is allowed to be NaN and is
+    # masked by the sequence model.
+    ragged = [c for c in cols if DEKAD_COL.match(c)]
+    if ragged:
+        nb = int(clim["dekads_before"].iloc[0]) if "dekads_before" in clim else 3
+        need = [c for c in ragged if int(DEKAD_COL.match(c).group("k")) <= nb]
+        df = df.dropna(subset=[c for c in cols if c not in ragged] + need + ["yield"])
+    else:
+        df = df.dropna(subset=cols + ["yield"])
     if before != len(df) and verbose:
         print(f"  [{aoi}] dropped {before - len(df):,} row(s) with a missing "
               f"feature or target")
-    df = df.assign(aoi=aoi).sort_values(["adm2_id", "harvest_year"]).reset_index(drop=True)
+    df = df.assign(aoi=aoi).sort_values(
+        ["adm2_id", "harvest_year"] + (["member"] if "member" in df else [])
+    ).reset_index(drop=True)
     if df.empty:
         raise ValueError(f"[{aoi}] no rows survived assembly")
     if verbose:
@@ -510,7 +637,7 @@ def build(roots: Roots, aois, source: str, crop: str, forecast_year: int,
           phenology_lag: int = 1, n_yield_lags: int = 3,
           phenology_suffix: str | None = None, ref_lags=(),
           verbose: bool = True, slice_policy: str = DEFAULT_SLICE_POLICY,
-          yield_shift: dict | None = None
+          yield_shift: dict | None = None, window: int = 1
           ) -> tuple[pd.DataFrame, list[str], list[dict]]:
     """Several AOIs stacked into one frame with an `aoi` column.
 
@@ -523,7 +650,7 @@ def build(roots: Roots, aois, source: str, crop: str, forecast_year: int,
         df, cols, info = build_aoi(roots, aoi, source, crop, forecast_year, reduce,
                                    years, covariates, phenology_lag, n_yield_lags,
                                    phenology_suffix, ref_lags, verbose, slice_policy,
-                                   (yield_shift or {}).get(aoi, 0))
+                                   (yield_shift or {}).get(aoi, 0), window)
         frames.append(df)
         colsets.append(cols)
         infos.append(info)
@@ -540,7 +667,7 @@ def build(roots: Roots, aois, source: str, crop: str, forecast_year: int,
                   f"{' ...' if len(extra) > 6 else ''}")
 
     lead = ["aoi", "adm2_id", "harvest_year", "yield"]
-    opt = [c for c in ("adm2", "adm1") if all(c in f.columns for f in frames)]
+    opt = [c for c in ("adm2", "adm1", "member") if all(c in f.columns for f in frames)]
     opt += [f"yref{int(k)}" for k in sorted({int(x) for x in ref_lags})]
     out = pd.concat([f[lead + opt + shared] for f in frames], ignore_index=True)
     # adm2_id is unique across cy-bench countries, but not guaranteed to be, and

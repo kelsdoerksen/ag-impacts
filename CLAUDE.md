@@ -156,6 +156,20 @@ lab PC more than once.
   that swings 40% a year and one that swings 5%. Per lag, because the spread
   of a k-year difference grows ~sqrt(k). Training-only, or the held-out year
   sets its own class boundary. `tau = 0.5` gives roughly balanced thirds.
+- **Raw DCPP member spread is not a forecast distribution.** Counting the
+  members of a per-member ensemble (`raw_` probabilities) gives only the
+  climate part of the uncertainty and is over-confident; quote `dressed_`
+  (or TabPFN's `q_`). See `docs/experiments-v2.md`.
+- **Tercile edges are Gaussian (±0.43 × unit training sd), and the dressing
+  width is a ratio to climatology's inner-fold error.** Empirical-quantile
+  edges and an RMS/sd width each gave a zero-skill forecast free RPSS/AUC
+  under leave-one-year-out (HU: +0.05 / 0.78). Do not "improve" either back.
+  Any new probabilistic path needs the zero-forecast control: RPSS ≈ 0.
+- **Windowed targets need buffered folds.** `--window 3` drops every training
+  window overlapping the held-out one; a plain year split would leave 2/3 of
+  the test target in two training rows.
+- **TabPFN: `tabpfn>=6.4,<7`, pinned to the open v2 weights in code.** Not
+  2.2.1, which pins pandas < 3 and scikit-learn < 1.7.
 - **Never quote direction accuracy alone.** Widening the band to 2 sigma took
   accuracy from 0.318 to 0.934 purely by growing the flat class to 93% of
   rows; the base-rate null rose with it and `hss` stayed at 0. Report

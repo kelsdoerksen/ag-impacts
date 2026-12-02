@@ -79,10 +79,12 @@ MODEL = "EC-Earth3" # default, will run with other models in the future as well
 META = {
     "adm2_id", "adm2", "adm1", "harvest_year", "hindcast_start",
     "forecast_year", "target_year", "season_start", "season_end", "n_blocks",
+    "season_days", "dekads_before",
 }
 
-# aggregate_blocks() names its columns "{feature}_m01" .. "_mNN".
-BLOCK_COL = re.compile(r"^(?P<base>.+)_m\d{2}$")
+# aggregate_blocks() names its columns "{feature}_m01" .. "_mNN";
+# aggregate_dekads() "{feature}_d00" .. "_dNN".
+BLOCK_COL = re.compile(r"^(?P<base>.+)_[md]\d{2}$")
 
 # Setting minimums of points to pool over
 MIN_N_POOLED = 10
@@ -168,7 +170,7 @@ def season_parquet(out_dir: Path, aoi: str, crop: str, forecast_year: int,
     """
     fy_tag = lead_tag(forecast_year, slice_policy)
     tag = "fixed" if fixed_season else crop
-    kind = "blocks" if reduce == "blocks" else "season"
+    kind = reduce if reduce in ("blocks", "dekads") else "season"
     name = f"features_{aoi}_{tag}_{fy_tag}{kind}_{harvest_year}.parquet"
     return out_dir / "features_admin2" / name
 
@@ -313,6 +315,11 @@ def build_cmd(a, aoi: str, source: str, out_dir: Path, forecast_year: int,
         cmd.append(f"--slice-policy={a.slice_policy}")
     if a.season:
         cmd.append(f"--season={a.season}")
+    if a.reduce == "dekads":
+        if a.dekads_before is not None:
+            cmd.append(f"--dekads-before={a.dekads_before}")
+        if a.max_dekads is not None:
+            cmd.append(f"--max-dekads={a.max_dekads}")
     if a.reduce == "blocks":
         cmd.append(f"--block-days={a.block_days}")
         if a.n_blocks:
@@ -354,7 +361,7 @@ def match_columns(df: pd.DataFrame, feats: list[str], reduce: str) -> list[str]:
     resolved from the data rather than from the --features string.
     """
     vals = value_columns(df)
-    if reduce != "blocks":
+    if reduce not in ("blocks", "dekads"):
         return [c for c in vals if c in feats]
     out = []
     for c in vals:
@@ -689,7 +696,11 @@ def main(argv=None):
     p.add_argument("--features", default=",".join(DEFAULT_FEATURES))
     # No "daily": aggregate_daily() emits one row per unit per DAY, keyed on
     # date with no harvest_year column, so it cannot be joined per region-year.
-    p.add_argument("--reduce", choices=["season", "blocks"], default="season")
+    p.add_argument("--reduce", choices=["season", "blocks", "dekads"], default="season")
+    p.add_argument("--dekads-before", type=int, default=None,
+                   help="--reduce dekads: pre-sowing dekads (era5_features default 3)")
+    p.add_argument("--max-dekads", type=int, default=None,
+                   help="--reduce dekads: dekads from sowing (era5_features default 24)")
     p.add_argument("--weight", default="cropland", choices=["cropland", "area", "none"])
     p.add_argument("--crop", default="maize")
     p.add_argument("--cy-country", help="cy-bench country code (default: the AOI tag)")
@@ -701,10 +712,17 @@ def main(argv=None):
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--skip-build", action="store_true",
                    help="only read existing parquets and correlate")
+    p.add_argument("--build-only", action="store_true",
+                   help="run the era5_features.py builds and stop: no join, no "
+                        "correlations. For --reduce dekads on large AOIs, where "
+                        "the long pairs table is ~27x the season one (BR: "
+                        "~127M rows, several GB in memory)")
     p.add_argument("--overwrite", action="store_true", help="rebuild stage 2/3 outputs")
     p.add_argument("--tag", default=None, help="suffix for the output filenames")
     p.add_argument("--go", action="store_true", help="without this, print the plan and exit")
     a = p.parse_args(argv)
+    if a.build_only and a.skip_build:
+        p.error("--build-only and --skip-build are opposites; pass one")
 
     share = _resolve_share(a.share)
     era5_root = Path(a.era5_root) if a.era5_root else share / "era5"
@@ -849,6 +867,25 @@ def main(argv=None):
                 failures.append((aoi, "ERA5", "build"))
                 continue
 
+        if a.build_only:
+            for fy in fys:
+                a.forecast_year = fy
+                dcpp_src = src_for(fy)
+                for mem in mems:
+                    source = f"{MODEL}_{mem}"
+                    d_dir = dcpp_dir(dcpp_root, aoi, mem)
+                    have_d = available_years(d_dir, aoi, source, fy, dcpp_src, a.stage)
+                    if not have_d:
+                        print(f"      {source} FY{fy}: no initialisations present -- skipping")
+                        failures.append((aoi, f"{source} FY{fy}", "no source years on disk"))
+                        continue
+                    print(f"      building {source} FY{fy} ({years_spec(have_d)}) ...", flush=True)
+                    cmd = build_cmd(a, aoi, source, d_dir, fy, have_d)
+                    if not run_build(cmd, aoi_out / "logs" /
+                                     f"{aoi}_{source}_{lead_tag(fy, a.slice_policy).rstrip('_')}.log"):
+                        failures.append((aoi, f"{source} FY{fy}", "build"))
+            continue
+
         era5 = _load_side(e_dir, aoi, a.crop, 0, harvest_years, a.reduce, fixed,
                           f"{aoi}/ERA5")
         if era5.empty:
@@ -974,6 +1011,11 @@ def main(argv=None):
             for q in paths:
                 print(f"      -> {q.name}")
 
+    if a.build_only:
+        print(f"\nbuild-only: {len(failures)} failure(s)"
+              + "".join(f"\n  {x}" for x in failures)
+              + f"\nlogs in {out_dir}/{{AOI}}/logs; no comparison run")
+        return 1 if failures else 0
     if not all_rows:
         raise SystemExit("no comparable data produced -- see the logs in "
                          f"{out_dir / 'logs'}")

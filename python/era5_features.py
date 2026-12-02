@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -738,29 +739,30 @@ def blocks_from_days(unit_ids, cal, year, fixed, block_days: int) -> int:
     return max(1, int(round(float(np.median(lens)) / block_days)))
 
 
-def aggregate_blocks(lay: Layout, year, w, names, cal, fixed=None,
-                     n_blocks: int = 6) -> pd.DataFrame:
-    """One row per (unit, harvest year); one column per (feature, block).
+def _aggregate_windows(lay: Layout, year, w, names, windows: dict,
+                       n_win: int, col: Callable[[str, int], str]) -> dict:
+    """Reduce each pixel over each of its unit's windows, then cropland-average.
 
-    Same pixel-first ordering as aggregate_season -- the feature was computed per
-    pixel upstream, here each pixel's own block window is reduced along time and
-    only then are pixels averaged by cropland weight. The only difference is that
-    the window is a sixth of the season rather than all of it, so a dry spell at
-    flowering is a different number from the same shortfall at maturity.
+    The shared engine of --reduce blocks and --reduce dekads. `windows` maps a
+    unit to a list of n_win (start, end) pairs; an entry may be None, meaning
+    that window does not exist for that unit (a dekad past its harvest), and
+    is left NaN. Pixel-first, as everywhere else: the feature was computed per
+    pixel upstream, each pixel's window is reduced along time here, and only
+    then are pixels averaged by cropland weight.
     """
     starts, unit_ids = group_starts(w)
     bounds = np.r_[starts, len(w)]
     wt = w["w"].to_numpy()
-    windows = block_windows(unit_ids, cal, year, fixed, n_blocks)
-    if not windows:
+    spans = [x for ws in windows.values() for x in ws if x is not None]
+    if not spans:
         raise SystemExit(
             f"no unit has a usable season window for harvest year {year} -- "
             f"check the crop calendar covers these adm2_ids.")
 
-    # Same slice selection as aggregate_season: the blocks of a season that
+    # Same slice selection as aggregate_season: the windows of a season that
     # crosses 31 Oct need the next lead slice of the SAME initialisation.
-    earliest = min(b[0][0] for b in windows.values())
-    latest_w = max(b[-1][1] for b in windows.values())
+    earliest = min(x[0] for x in spans)
+    latest_w = max(x[1] for x in spans)
     wanted = season_slices(year, lay.forecast_year, earliest, latest_w,
                            lay.slice_policy)
     have = [(sy, ld) for sy, ld in wanted if lay.features_slice(sy, ld).exists()]
@@ -770,8 +772,8 @@ def aggregate_blocks(lay: Layout, year, w, names, cal, fixed=None,
             f"harvest year {year}: none of the needed slices exist "
             f"{[f'fy{l}_s{y}' for y, l in wanted]}; run --stage=features first")
 
-    cols = [f"{nm}_m{b + 1:02d}" for nm in names for b in range(n_blocks)]
-    results = {c: np.full(len(unit_ids), np.nan) for c in cols}
+    results = {col(nm, b): np.full(len(unit_ids), np.nan)
+               for nm in names for b in range(n_win)}
 
     with contextlib.ExitStack() as stack:
         dsets = [stack.enter_context(open_nc(lay.features_slice(sy, ld)))
@@ -805,17 +807,37 @@ def aggregate_blocks(lay: Layout, year, w, names, cal, fixed=None,
                 if uid not in windows:
                     continue
                 pw = wt[bounds[gi]:bounds[gi + 1]]
-                for bi, (b0, b1) in enumerate(windows[uid]):
-                    sel = (times >= b0) & (times <= b1)
+                for bi, win in enumerate(windows[uid]):
+                    if win is None:
+                        continue
+                    sel = (times >= win[0]) & (times <= win[1])
                     if not sel.any():
                         continue
                     block = vals[bounds[gi]:bounds[gi + 1], sel]
                     per_pixel = season_reduce(block, spec.reduce)
                     ok = ~np.isnan(per_pixel) & (pw > 0)
                     if ok.any():
-                        results[f"{name}_m{bi + 1:02d}"][gi] = np.average(
+                        results[col(name, bi)][gi] = np.average(
                             per_pixel[ok], weights=pw[ok])
             del vals
+    return results
+
+
+def aggregate_blocks(lay: Layout, year, w, names, cal, fixed=None,
+                     n_blocks: int = 6) -> pd.DataFrame:
+    """One row per (unit, harvest year); one column per (feature, block).
+
+    Same pixel-first ordering as aggregate_season -- the feature was computed per
+    pixel upstream, here each pixel's own block window is reduced along time and
+    only then are pixels averaged by cropland weight. The only difference is that
+    the window is a sixth of the season rather than all of it, so a dry spell at
+    flowering is a different number from the same shortfall at maturity.
+    """
+    _, unit_ids = group_starts(w)
+    windows = block_windows(unit_ids, cal, year, fixed, n_blocks)
+    results = _aggregate_windows(lay, year, w, names, windows, n_blocks,
+                                 lambda nm, b: f"{nm}_m{b + 1:02d}")
+    cols = list(results)
 
     df = pd.DataFrame({"adm2_id": unit_ids, **results})
     df = df.merge(unit_meta(w), on="adm2_id", how="left")
@@ -828,6 +850,81 @@ def aggregate_blocks(lay: Layout, year, w, names, cal, fixed=None,
     df["target_year"] = year
     lead = ["adm2_id", "adm2", "adm1", "harvest_year", "hindcast_start", "forecast_year",
             "target_year", "season_start", "season_end", "n_blocks"]
+    return df[lead + cols]
+
+
+# Dekads: 10-day windows on each unit's OWN crop calendar, counted from sowing.
+DEKAD_DAYS = 10
+DEFAULT_DEKADS_BEFORE = 3      # 30 days of pre-sowing conditions (soil moisture proxy)
+DEFAULT_MAX_DEKADS = 24        # 240 days from sowing; >= the median season in every AOI
+
+
+def dekad_windows(unit_ids, cal, year, fixed=None,
+                  n_before: int = DEFAULT_DEKADS_BEFORE,
+                  max_dekads: int = DEFAULT_MAX_DEKADS):
+    """Fixed 10-day windows from (sowing - 10 * n_before), per unit.
+
+    WHY DEKADS RATHER THAN BLOCKS. Blocks are equal FRACTIONS of each unit's
+    season, so a block is 25 days in Senegal and 39 in Argentina. That is
+    right for one AOI's design matrix, wrong for a model pooled across AOIs:
+    the same position in the sequence would be a different amount of time,
+    and a heat sum over 25 days is not comparable with one over 39. Dekads are
+    the same length everywhere and are anchored at each unit's own sowing
+    date, so dekad k is "k dekads after sowing" in every country -- the
+    alignment a cross-region model needs to share what it learns.
+
+    THE SEQUENCE IS RAGGED BY DESIGN. Dekad k exists for a unit while it
+    starts on or before that unit's harvest date; after that it is None, and
+    stage 3 writes NaN, which the sequence model reads as padding. The last
+    in-season dekad may run up to 9 days past harvest -- a dekad is a full 10
+    days or it is not a dekad, and an accumulated feature needs every day of
+    its window (season_reduce). Seasons longer than max_dekads are truncated
+    at the end; the CLI reports how many units that affects.
+
+    Index 0 is the first pre-sowing dekad; sowing is index n_before.
+    """
+    out = {}
+    n = n_before + max_dekads
+    for uid, (start, end) in season_windows(unit_ids, cal, year, fixed).items():
+        t0 = start - pd.Timedelta(days=DEKAD_DAYS * n_before)
+        wins = []
+        for k in range(n):
+            a = t0 + pd.Timedelta(days=DEKAD_DAYS * k)
+            wins.append((a, a + pd.Timedelta(days=DEKAD_DAYS - 1)) if a <= end else None)
+        out[uid] = wins
+    return out
+
+
+def aggregate_dekads(lay: Layout, year, w, names, cal, fixed=None,
+                     n_before: int = DEFAULT_DEKADS_BEFORE,
+                     max_dekads: int = DEFAULT_MAX_DEKADS) -> pd.DataFrame:
+    """One row per (unit, harvest year); one column per (feature, dekad).
+
+    Columns are {feature}_dNN, NN = 0 .. n_before + max_dekads - 1, with
+    sowing at NN = n_before. `dekads_before` and `season_days` are written as
+    metadata so a reader can rebuild the in-season mask without the calendar.
+    """
+    _, unit_ids = group_starts(w)
+    windows = dekad_windows(unit_ids, cal, year, fixed, n_before, max_dekads)
+    n = n_before + max_dekads
+    results = _aggregate_windows(lay, year, w, names, windows, n,
+                                 lambda nm, k: f"{nm}_d{k:02d}")
+    cols = list(results)
+    seas = season_windows(unit_ids, cal, year, fixed)
+
+    df = pd.DataFrame({"adm2_id": unit_ids, **results})
+    df = df.merge(unit_meta(w), on="adm2_id", how="left")
+    df["harvest_year"] = year
+    df["season_start"] = [seas[u][0] if u in seas else pd.NaT for u in unit_ids]
+    df["season_end"] = [seas[u][1] if u in seas else pd.NaT for u in unit_ids]
+    df["season_days"] = [(seas[u][1] - seas[u][0]).days + 1 if u in seas else np.nan
+                         for u in unit_ids]
+    df["dekads_before"] = n_before
+    df["hindcast_start"] = year - lay.forecast_year
+    df["forecast_year"] = lay.forecast_year
+    df["target_year"] = year
+    lead = ["adm2_id", "adm2", "adm1", "harvest_year", "hindcast_start", "forecast_year",
+            "target_year", "season_start", "season_end", "season_days", "dekads_before"]
     return df[lead + cols]
 
 
@@ -1131,14 +1228,16 @@ def aggregate_season(lay: Layout, year, w, names, cal, fixed=None) -> pd.DataFra
 
 
 def stage_aggregate(lay, years, names, reduce, weighting, crop, cy_country, season,
-                    overwrite, block_days: int = 30, n_blocks: int | None = None):
+                    overwrite, block_days: int = 30, n_blocks: int | None = None,
+                    dekads_before: int = DEFAULT_DEKADS_BEFORE,
+                    max_dekads: int = DEFAULT_MAX_DEKADS):
     lay.admin2.mkdir(parents=True, exist_ok=True)
     w = load_weights(lay, weighting)
     print(f"  weights: {len(w)} pixel-unit pairs over {w.adm2_id.nunique()} units "
           f"({weighting}-weighted)")
 
     fixed = tuple(float(x) for x in season.split(":")) if season else None
-    seasonal = reduce in ("season", "blocks")
+    seasonal = reduce in ("season", "blocks", "dekads")
     cal = pd.DataFrame() if fixed else (
         load_crop_calendar(lay, crop, cy_country) if seasonal else pd.DataFrame())
 
@@ -1176,6 +1275,16 @@ def stage_aggregate(lay, years, names, reduce, weighting, crop, cy_country, seas
             print(f"  {n_blocks} blocks/season; season length "
                   f"{min(lens)}-{max(lens)} days -> blocks of "
                   f"~{min(lens)//n_blocks}-{max(lens)//n_blocks} days")
+    if reduce == "dekads":
+        _, uids = group_starts(w)
+        lens = np.array([(e - s).days + 1 for s, e in
+                         season_windows(uids, cal, years[0], fixed).values()])
+        if len(lens):
+            cut = int((lens > DEKAD_DAYS * max_dekads).sum())
+            print(f"  dekads: {dekads_before} before sowing + up to {max_dekads} "
+                  f"from sowing ({DEKAD_DAYS * max_dekads} days); season length "
+                  f"{lens.min()}-{lens.max()} days (median {int(np.median(lens))}); "
+                  f"{cut} of {len(lens)} unit(s) truncated at the end")
 
     # Lead-time marker on the admin-2 outputs too: two leads verifying against
     # the same harvest year are two different predictions and must not share a
@@ -1188,7 +1297,7 @@ def stage_aggregate(lay, years, names, reduce, weighting, crop, cy_country, seas
             out = lay.admin2 / f"features_{lay.aoi}_{fy_tag}daily_{year}.parquet"
         else:
             tag = "fixed" if fixed else crop
-            kind = "blocks" if reduce == "blocks" else "season"
+            kind = reduce if reduce in ("blocks", "dekads") else "season"
             out = lay.admin2 / f"features_{lay.aoi}_{tag}_{fy_tag}{kind}_{year}.parquet"
         if out.exists() and not overwrite:
             print(f"  {year}: exists, skipping ({out.name})")
@@ -1198,6 +1307,9 @@ def stage_aggregate(lay, years, names, reduce, weighting, crop, cy_country, seas
                 df = aggregate_daily(lay, year, w, names)
             elif reduce == "blocks":
                 df = aggregate_blocks(lay, year, w, names, cal, fixed, n_blocks)
+            elif reduce == "dekads":
+                df = aggregate_dekads(lay, year, w, names, cal, fixed,
+                                      dekads_before, max_dekads)
             else:
                 df = aggregate_season(lay, year, w, names, cal, fixed)
         except SeasonUnavailable as e:
@@ -1208,8 +1320,13 @@ def stage_aggregate(lay, years, names, reduce, weighting, crop, cy_country, seas
             skipped.append(year)
             continue
         df.to_parquet(out, index=False)
-        value_cols = [c for c in df.columns if c.split("_m")[0] in names or c in names]
-        filled = df[value_cols].notna().all(axis=1).sum()
+        value_cols = [c for c in df.columns
+                      if c in names or re.sub(r"_[md]\d{2}$", "", c) in names]
+        # Dekads are ragged by design (NaN past harvest), so "complete" there
+        # means every sowing-to-harvest dekad is present.
+        in_season = value_cols if reduce != "dekads" else \
+            [c for c in value_cols if int(c[-2:]) < dekads_before + 1]
+        filled = df[in_season].notna().all(axis=1).sum()
         print(f"  {year}: wrote {out.name} ({len(df)} rows, {filled} complete)")
     if skipped:
         print(f"  {len(skipped)} harvest year(s) skipped as unbuildable: "
@@ -1277,14 +1394,22 @@ def main(argv=None):
                    help="comma-separated; see --list-features")
     p.add_argument("--param", action="append", metavar="FEAT.arg=value",
                    help="override a feature parameter, e.g. gdd.tbase=8")
-    p.add_argument("--reduce", choices=["daily", "season", "blocks"], default="daily",
+    p.add_argument("--reduce", choices=["daily", "season", "blocks", "dekads"],
+                   default="daily",
                    help="daily: weighted mean per unit per day. season: accumulate over "
                         "the whole crop-calendar window, one row per unit per harvest "
                         "year. blocks: the same, but split into consecutive "
                         "season-relative windows (~--block-days long), giving one column "
                         "per feature per block (gdd_m01, pr_m04, ...). Season totals "
                         "cannot separate a dry spell at flowering from the same shortfall "
-                        "at maturity; blocks can.")
+                        "at maturity; blocks can. dekads: fixed 10-day windows counted "
+                        "from each unit's sowing date (gdd_d00, ...), the same length in "
+                        "every AOI -- the input for a cross-region sequence model.")
+    p.add_argument("--dekads-before", type=int, default=DEFAULT_DEKADS_BEFORE,
+                   metavar="N", help="--reduce=dekads: pre-sowing dekads (default 3)")
+    p.add_argument("--max-dekads", type=int, default=DEFAULT_MAX_DEKADS, metavar="N",
+                   help="--reduce=dekads: dekads from sowing, longer seasons are "
+                        "truncated (default 24 = 240 days)")
     p.add_argument("--block-days", type=int, default=30, metavar="N",
                    help="Target block length for --reduce=blocks. The season is split "
                         "into equal fractions, so actual blocks land near this. "
@@ -1345,7 +1470,8 @@ def main(argv=None):
     print(f"  root: {lay.root}"
           + ("" if lay.root.exists() else "   <-- DOES NOT EXIST"))
     print(f"  out: {lay.out}")
-    if not lay.root.exists() and a.reduce in ("season", "blocks") and not a.season:
+    if not lay.root.exists() and a.reduce in ("season", "blocks", "dekads") \
+            and not a.season:
         # Stage 2 can take a long time; failing on a missing calendar only after
         # it finishes wastes all of it.
         print(f"  ! --root does not exist, and --reduce={a.reduce} needs the "
@@ -1359,7 +1485,8 @@ def main(argv=None):
     if a.stage in ("aggregate", "both"):
         print(f"\nStage 3: admin-2 aggregation ({a.reduce})")
         stage_aggregate(lay, years, names, a.reduce, a.weight, a.crop, cy_country,
-                        a.season, a.overwrite, a.block_days, a.n_blocks)
+                        a.season, a.overwrite, a.block_days, a.n_blocks,
+                        a.dekads_before, a.max_dekads)
     print("\nDone.")
     return 0
 
