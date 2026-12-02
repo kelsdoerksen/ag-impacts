@@ -243,6 +243,53 @@ class TabPFNModel(BaseEstimator):
         return np.column_stack([np.asarray(v, float) for v in q])
 
 
+class GroupedLogRegCV(BaseEstimator):
+    """LogisticRegressionCV whose C is chosen by holding out whole GROUPS.
+
+    sklearn's LogisticRegressionCV(cv=4) splits ROWS. Rows from one year share
+    that year's weather, so each validation fold has near-duplicates of itself
+    in training, every C looks better than it is, and the selected penalty is
+    too weak -- over-confident probabilities. Same failure GroupedRidgeCV
+    exists to avoid. Until 2026-12-02 the classifier used row folds despite
+    CLAUDE.md saying otherwise; runs made before carry no `logreg_cv` stamp in
+    run_meta.json.
+
+    `scoring`: balanced_accuracy for the direction task (as before);
+    neg_log_loss for the tercile task, whose probabilities are what is scored.
+    """
+
+    def __init__(self, Cs=None, n_splits: int = 4, scoring: str = "balanced_accuracy",
+                 random_state: int = 42):
+        self.Cs = Cs
+        self.n_splits = n_splits
+        self.scoring = scoring
+        self.random_state = random_state
+
+    def fit(self, X, y, groups=None):
+        from sklearn.model_selection import GroupKFold
+        Cs = np.logspace(-4, 3, 15) if self.Cs is None else self.Cs
+        n_groups = 0 if groups is None else len(np.unique(groups))
+        if groups is None or n_groups < 3:
+            cv = self.n_splits
+        else:
+            cv = list(GroupKFold(n_splits=min(self.n_splits, n_groups))
+                      .split(X, y, np.asarray(groups)))
+        self._est = LogisticRegressionCV(
+            Cs=Cs, cv=cv, max_iter=5000, class_weight="balanced",
+            scoring=self.scoring, random_state=self.random_state, n_jobs=-1).fit(X, y)
+        self.classes_ = self._est.classes_
+        self.coef_ = self._est.coef_
+        self.C_ = float(np.ravel(self._est.C_)[0])
+        self.n_groups_ = n_groups
+        return self
+
+    def predict(self, X):
+        return self._est.predict(X)
+
+    def predict_proba(self, X):
+        return self._est.predict_proba(X)
+
+
 class GroupedMLP(BaseEstimator):
     """An MLP whose weight decay is chosen by holding out whole GROUPS.
 
@@ -355,7 +402,8 @@ class YieldModel:
     """
 
     def __init__(self, model_type: str, random_state: int = 42,
-                 task: str = "regress", mlp_hidden=None, mlp_alpha=None):
+                 task: str = "regress", mlp_hidden=None, mlp_alpha=None,
+                 clf_scoring: str = "balanced_accuracy"):
         if task not in TASKS:
             raise ValueError(f"Unknown task {task!r}. Choose from: {TASKS}")
         allowed = CLASSIFIERS if task == "classify" else REGRESSORS
@@ -366,6 +414,7 @@ class YieldModel:
             )
         self.model_type = model_type
         self.task = task
+        self.clf_scoring = clf_scoring
         # Pinning alpha skips the grouped search entirely, which is the
         # difference between minutes and hours on a large panel. Worth doing
         # once the search has told you which decade matters.
@@ -473,14 +522,13 @@ class YieldModel:
             return TabPFNModel(task="classify", random_state=random_state)
         if model_type == "logreg":
             # The regularised linear counterpart, and the one to compare the
-            # others against: its penalty is chosen by holding out whole years,
-            # so if it wins there was no nonlinearity worth the extra capacity.
+            # others against: its penalty is chosen by holding out whole years
+            # (GroupedLogRegCV), so if it wins there was no nonlinearity worth
+            # the extra capacity.
             return Pipeline([
                 ("scale", StandardScaler()),
-                ("model", LogisticRegressionCV(
-                    Cs=np.logspace(-4, 3, 15), cv=4, max_iter=5000,
-                    class_weight="balanced", scoring="balanced_accuracy",
-                    random_state=random_state, n_jobs=-1)),
+                ("model", GroupedLogRegCV(scoring=self.clf_scoring,
+                                          random_state=random_state)),
             ])
 
     def fit(self, X, y, groups=None):
@@ -547,7 +595,7 @@ class YieldModel:
         if not isinstance(self._model, Pipeline):
             return False
         return isinstance(self._model.named_steps.get("model"),
-                          (GroupedRidgeCV, GroupedMLP))
+                          (GroupedRidgeCV, GroupedMLP, GroupedLogRegCV))
 
     def predict(self, X):
         p = self._model.predict(X)

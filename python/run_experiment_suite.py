@@ -250,10 +250,25 @@ def read_entry(a, j: Job) -> dict | None:
         return None
 
 
+# A run only counts as done if its run_meta.json carries these stamps. Lets a
+# fix to a model invalidate its earlier runs without touching the ledger:
+# logreg chose C by ROW folds until 2026-12-02 (models.GroupedLogRegCV).
+REQUIRED_META = {"logreg": ("logreg_cv", "grouped-years")}
+
+
 def is_done(a, j: Job) -> bool:
     e = read_entry(a, j)
-    return bool(e and e.get("status") == "ok"
-                and (Path(e["run_dir"]) / "metrics_overall.csv").exists())
+    if not (e and e.get("status") == "ok"
+            and (Path(e["run_dir"]) / "metrics_overall.csv").exists()):
+        return False
+    need = REQUIRED_META.get(j.model)
+    if need:
+        try:
+            meta = json.loads((Path(e["run_dir"]) / "run_meta.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        return meta.get(need[0]) == need[1]
+    return True
 
 
 WROTE = re.compile(r"wrote \d+ file\(s\) to (.+?)\s*$")

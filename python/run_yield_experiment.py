@@ -810,8 +810,10 @@ def fit_fold_tercile(train, test, feats, a, hidden):
         return None, None
 
     def fit_predict(tr, ytr, te):
+        # Terciles are scored as probabilities, so C is chosen by log-loss.
         model = YieldModel(a.model, random_state=a.seed, task="classify",
-                           mlp_hidden=hidden, mlp_alpha=a.mlp_alpha)
+                           mlp_hidden=hidden, mlp_alpha=a.mlp_alpha,
+                           clf_scoring="neg_log_loss")
         model.fit(tr[feats], ytr.astype(str), groups=tr["harvest_year"].to_numpy())
         P = np.asarray(model.predict_proba(te[feats]), float)
         cls = [str(c) for c in model.classes_]
@@ -1392,6 +1394,8 @@ def main(argv=None):
             "yield_min_lag": max(1, a.forecast_year) if "yield_history" in covs else None,
             "yield_shift": yshift,
             "model": a.model, "target": a.target, "window": a.window,
+            # Version stamp the suite checks before counting a run as done.
+            "logreg_cv": "grouped-years" if a.model == "logreg" else None,
             "member_train": a.member_train if is_members else None,
             "prob": bool(a.prob), "prob_variants": variants,
             "dress_folds": a.dress_folds if a.prob else None,
