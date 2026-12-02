@@ -403,7 +403,7 @@ class YieldModel:
 
     def __init__(self, model_type: str, random_state: int = 42,
                  task: str = "regress", mlp_hidden=None, mlp_alpha=None,
-                 clf_scoring: str = "balanced_accuracy"):
+                 clf_scoring: str = "balanced_accuracy", device: str = "auto"):
         if task not in TASKS:
             raise ValueError(f"Unknown task {task!r}. Choose from: {TASKS}")
         allowed = CLASSIFIERS if task == "classify" else REGRESSORS
@@ -415,6 +415,9 @@ class YieldModel:
         self.model_type = model_type
         self.task = task
         self.clf_scoring = clf_scoring
+        # tabpfn only. "auto" takes cuda:0, so two GPU jobs on one machine
+        # collide unless the caller names a device (cuda:1).
+        self.device = device
         # Pinning alpha skips the grouped search entirely, which is the
         # difference between minutes and hours on a large panel. Worth doing
         # once the search has told you which decade matters.
@@ -471,7 +474,8 @@ class YieldModel:
                                      **self._mlp_kw)),
             ])
         if model_type == "tabpfn":
-            return TabPFNModel(task="regress", random_state=random_state)
+            return TabPFNModel(task="regress", random_state=random_state,
+                               device=self.device)
         if model_type == "enet":
             # l1_ratio grid rather than a fixed value: with correlated seasonal
             # aggregates, pure lasso arbitrarily keeps one of a colinear pair,
@@ -519,7 +523,8 @@ class YieldModel:
                                      **self._mlp_kw)),
             ])
         if model_type == "tabpfn":
-            return TabPFNModel(task="classify", random_state=random_state)
+            return TabPFNModel(task="classify", random_state=random_state,
+                               device=self.device)
         if model_type == "logreg":
             # The regularised linear counterpart, and the one to compare the
             # others against: its penalty is chosen by holding out whole years

@@ -273,7 +273,9 @@ def fit_tabular(a, Xn, z, w, is_fit, is_val, is_test, years):
     n = min(len(idx), 10_000 if a.arch == "tabpfn" else a.tabular_rows)
     p = w[idx] / w[idx].sum() if a.balance else None
     pick = rng.choice(idx, n, replace=a.balance, p=p)
-    model = YieldModel(a.arch, random_state=a.seed)
+    # --device reaches TabPFN too: without it tabpfn takes cuda:0 and
+    # collides with a suite TabPFN session on the same GPU (OOM, 2026-12-02).
+    model = YieldModel(a.arch, random_state=a.seed, device=a.device)
     model.fit(flat[pick], z[pick], groups=years[pick])
     zv = np.asarray(model.predict(flat[is_val]), float)
     zt = np.asarray(model.predict(flat[is_test]), float)
