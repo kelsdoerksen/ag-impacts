@@ -551,14 +551,19 @@ def main(argv=None):
         fig_tabpfn_ridge(R, tables[("anomaly_p", "tabpfn")], out)
     if R is not None and ("mean3", "ridge") in tables:
         fig_mean3(R, tables[("mean3", "ridge")], out)
-    G = fig_global(share, L, out)
+    # Global (leave-one-AOI-out) models, ERA5 and DCPP side by side.
+    G = fig_global_pair(share, L, out)
     if G is not None:
         G.to_csv(out / "table_global_model.csv", index=False)
+    Gp = fig_global_pair(share, L, out, metric="rpss", name="fig10_global_rpss")
+    if Gp is not None:
+        Gp.to_csv(out / "table_global_model_rpss.csv", index=False)
+    # Per-AOI district maps.
+    fig_maps_per_aoi(share, L, out)
+    global_maps_pair(share, L, out)
     print(f"\nfigures and tables in {out}")
 
 
-if __name__ == "__main__":
-    main()
 
 
 # ------------------------------------------------------------------ global detail
@@ -906,3 +911,146 @@ def fig_maps_per_aoi(share, L, out, arms=("era5", "fy1", "fy1m"), model="ridge",
         save(fig, out, f"fig12_map_{aoi}")
         done.append(aoi)
     return done
+
+
+# ------------------------------------------------------------------ global: ERA5 and DCPP
+GLOBAL_SOURCES = {"era5": ("seq_era5_*loao-last*", "era5", "ERA5 (observed weather)"),
+                  "dcpp": ("seq_dcpp-ens_*loao-last*", "fy1", "DCPP FY1 (ensemble mean)")}
+
+
+def _latest_runs(share, pattern):
+    """Latest FINISHED loao-last run per architecture."""
+    runs = {}
+    for d in sorted(glob.glob(str(share / "experiments" / pattern))):
+        if not (Path(d) / "metrics_overall.csv").exists():
+            continue
+        arch = json.load(open(Path(d) / "run_meta.json")).get("arch", "gru")
+        runs[arch] = Path(d)                    # sorted by timestamp: last wins
+    return runs
+
+
+def global_rows_src(share, L, src):
+    """Per-row SSE/RPS for the global models of one source + own-AOI ridge."""
+    pattern, own_arm, _ = GLOBAL_SOURCES[src]
+    out = []
+    for arch, rd in _latest_runs(share, pattern).items():
+        g = pd.read_csv(rd / "predictions.csv", dtype={"adm2_id": str})
+        for aoi, ga in g.groupby("aoi"):
+            r = L[(L.aoi == aoi) & (L.target == "anomaly_p") & (L.model == "ridge") & (L.arm == own_arm)]
+            if r.empty:
+                continue
+            own = pd.read_csv(r.iloc[0].run_dir / "predictions.csv", dtype={"adm2_id": str})
+            m = ga.merge(own, on=["adm2_id", "harvest_year"], suffixes=("_g", "_o"))
+            if len(m) < 5:
+                continue
+            for who, sfx in ((arch, "_g"), ("own-AOI ridge", "_o")):
+                O = onehot(m[f"y_cat{sfx}"].fillna("near"))
+                P = m[[f"p_{c}{sfx}" for c in TERCILE_CLASSES]].to_numpy(float)
+                out.append(pd.DataFrame({
+                    "src": src, "aoi": aoi, "who": who, "harvest_year": m.harvest_year,
+                    "adm2_id": m.adm2_id,
+                    "sse": (m[f"y_true{sfx}"] - m[f"y_pred{sfx}"]) ** 2,
+                    "ssc": (m[f"y_true{sfx}"] - m[f"y_clim{sfx}"]) ** 2,
+                    "rps": rps(P, O), "rpsc": rps(np.full_like(P, 1 / 3), O),
+                    "obs": m[f"y_true{sfx}"] - m[f"y_clim{sfx}"],
+                    "pred": m[f"y_pred{sfx}"] - m[f"y_clim{sfx}"]}))
+    if not out:
+        return None
+    return pd.concat(out, ignore_index=True).drop_duplicates(
+        ["aoi", "who", "adm2_id", "harvest_year"])
+
+
+def fig_global_pair(share, L, out, metric="r2_anom", name="fig8_global_model"):
+    """Side-by-side panels: global models vs own-AOI ridge, ERA5 | DCPP FY1."""
+    D = {s: global_rows_src(share, L, s) for s in GLOBAL_SOURCES}
+    D = {s: d for s, d in D.items() if d is not None}
+    if not D:
+        return None
+    first = D.get("era5", next(iter(D.values())))
+    own = first[first.who == "own-AOI ridge"]
+    order = list(own.groupby("aoi").apply(lambda d: 1 - d.sse.sum() / d.ssc.sum())
+                 .sort_values(ascending=False).index)
+    for d in D.values():
+        order += [a for a in d.aoi.unique() if a not in order]
+    fig, axes = plt.subplots(1, len(D), figsize=(7 * len(D), 0.55 * len(order) + 2),
+                             sharey=True, squeeze=False)
+    rows = []
+    for ax, (src, d) in zip(axes[0], D.items()):
+        y = np.arange(len(order))
+        whos = [w for w in GLOBAL_STYLE if w in set(d.who)]
+        off = np.linspace(-0.27, 0.27, len(whos))
+        ax.axvline(0, color=INK2, lw=1)
+        for who, o in zip(whos, off):
+            mk, c = GLOBAL_STYLE[who]
+            pts = [metric_ci(d[(d.aoi == a) & (d.who == who)], metric)
+                   if not d[(d.aoi == a) & (d.who == who)].empty else (np.nan,) * 3
+                   for a in order]
+            v, lo, hi = (np.array(x) for x in zip(*pts))
+            ax.errorbar(v, y + o, xerr=[v - lo, hi - v], fmt=mk, ms=7, color=c,
+                        elinewidth=1.5, label=GLOBAL_LABEL[who])
+            rows += [{"src": src, "aoi": a, "who": who, metric: vv, "lo": l_, "hi": h_}
+                     for a, vv, l_, h_ in zip(order, v, lo, hi)]
+        ax.set_xlim(-0.6, 0.65)
+        ax.set_yticks(y, order)
+        ax.set_title(GLOBAL_SOURCES[src][2], loc="left")
+        ax.set_xlabel(("R² anomaly" if metric == "r2_anom" else "RPSS")
+                      + " on each AOI's last 3 well-covered years")
+    axes[0][0].invert_yaxis()
+    axes[0][-1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=10)
+    fig.suptitle("Transfer to an unseen country: global models (trained on other AOIs only) "
+                 "vs each AOI's own model", x=0.02, ha="left", y=1.02, fontsize=14)
+    SUBTITLE[name] = ("Target: detrended yield anomaly (z-score per district for the global "
+                      "models). Global models see 10-day climate anomalies from sowing, "
+                      "never the test AOI, and only years before the test year. Own-AOI "
+                      "ridge: leave-one-year-out on that AOI, same source, same rows. "
+                      "Bars: 90% CI over years (3 per AOI).")
+    save(fig, out, name)
+    return pd.DataFrame(rows)
+
+
+def global_maps_pair(share, L, out, aois=None):
+    """Per AOI: own-AOI ridge and global GRU, ERA5 and DCPP, district R² over 3 years."""
+    from report_dcpp_era5 import local_equal_area, view_extent
+    D = {s: global_rows_src(share, L, s) for s in GLOBAL_SOURCES}
+    D = {s: d for s, d in D.items() if d is not None}
+    cache = out / "_map_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    panels = [(s, w) for s in D for w in ("own-AOI ridge", "gru")]
+    for aoi in (aois or sorted({a for d in D.values() for a in d.aoi.unique()})):
+        sk, ids = {}, set()
+        for s, w in panels:
+            d = D[s][(D[s].aoi == aoi) & (D[s].who == w)]
+            if not d.empty:
+                sk[(s, w)] = unit_skill(d)
+                ids |= set(d.adm2_id)
+        if len(sk) < 2:
+            continue
+        poly = _unit_polys(share, aoi, ids, cache)
+        poly = poly.to_crs(local_equal_area(poly.total_bounds))
+        box, _ = view_extent(poly)
+        px, py = 0.04 * (box[2] - box[0]), 0.04 * (box[3] - box[1])
+        box = (box[0] - px, box[1] - py, box[2] + px, box[3] + py)
+        fig, axes = plt.subplots(1, len(sk), figsize=(3.8 * len(sk), 4.6))
+        for ax, key in zip(np.atleast_1d(axes), sk):
+            s, w = key
+            poly.assign(skill=poly.adm_id.map(sk[key])).plot(
+                ax=ax, column="skill", cmap=DIVERGING, vmin=-0.5, vmax=0.5,
+                edgecolor="white", lw=0.15, missing_kwds={"color": "#d9d9d9"})
+            ax.set_xlim(box[0], box[2]), ax.set_ylim(box[1], box[3])
+            ax.set_axis_off()
+            ax.set_title(f"{'ERA5' if s == 'era5' else 'DCPP FY1'}\n"
+                         f"{'own-AOI ridge' if w != 'gru' else 'global GRU (unseen AOI)'}",
+                         loc="left", fontsize=11)
+        sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.5, 0.5))
+        fig.colorbar(sm, ax=axes, orientation="horizontal", fraction=0.05, pad=0.03,
+                     shrink=0.6).set_label("district R² anomaly, last 3 test years")
+        fig.suptitle(f"{aoi}: own model vs global model, ERA5 and DCPP", x=0.02, ha="left",
+                     y=1.03, fontsize=13)
+        SUBTITLE[f"fig13_global_map_{aoi}"] = (
+            "District R² over only 3 test years: noisy by construction. Read the overall "
+            "colour, not individual districts.")
+        save(fig, out, f"fig13_global_map_{aoi}")
+
+
+if __name__ == "__main__":
+    main()
