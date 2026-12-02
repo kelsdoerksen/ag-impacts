@@ -294,9 +294,19 @@ def make_folds(df, split: str, year_blocks: int, seed: int, last_n: int = 1):
     if split == "loyo":
         return [(None, [int(y)], None) for y in years]
     if split == "loao-last":
+        # "Latest" means latest with real coverage: cy-bench BF reports ~45
+        # provinces a year to 2014 and ONE from 2016, so its literal last
+        # years would score a single unit. Years with fewer than half the
+        # AOI's median units-per-year are passed over.
         out = []
         for aoi, g in df.groupby("aoi", sort=True):
-            for h in sorted(g["harvest_year"].unique())[-last_n:]:
+            n_u = g.drop_duplicates(["unit", "harvest_year"]).groupby("harvest_year")["unit"].size()
+            good = sorted(n_u[n_u >= 0.5 * n_u.median()].index)
+            skipped = sorted(set(n_u.index[n_u.index > good[-1]]))
+            if skipped:
+                print(f"  {aoi}: last year(s) {skipped} skipped, "
+                      f"{n_u.loc[skipped].tolist()} unit(s) vs median {int(n_u.median())}")
+            for h in good[-last_n:]:
                 out.append(([aoi], [int(h)], int(h)))
         return out
     rng = np.random.default_rng(seed)

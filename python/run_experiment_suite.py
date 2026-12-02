@@ -492,6 +492,14 @@ def prob_metrics(d: pd.DataFrame) -> dict:
 def collect(a) -> None:
     led = ledger_dir(a)
     entries = [json.loads(p.read_text()) for p in sorted((led / "jobs").glob("*.json"))]
+    # The ledger records run_dir as the machine that ran it saw it (the lab
+    # PC's /mnt/CRL_storage). Collecting from another mount of the same share
+    # (a Mac's /Volumes/CRL_storage) finds the run under --out by its name.
+    for e in entries:
+        if e.get("run_dir") and not Path(e["run_dir"]).exists():
+            alt = Path(a.out) / Path(e["run_dir"]).name
+            if alt.exists():
+                e["run_dir"] = str(alt)
     entries = [e for e in entries if e.get("status") == "ok"
                and (Path(e["run_dir"]) / "predictions.csv").exists()]
     if not entries:
