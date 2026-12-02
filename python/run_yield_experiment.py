@@ -611,20 +611,22 @@ def _collapse_members(long: pd.DataFrame) -> pd.DataFrame:
     first = long.drop_duplicates(key).set_index(key)
     keep = [c for c in ("aoi", "adm2_id", "y_true", "y_clim", "y_ref", "s_ref",
                         "t_true", "t_clim") if c in first.columns]
-    out = first[keep].loc[wide.index].copy()
-    out["y_pred"] = wide.mean(axis=1)
-    out["ens_sd"] = wide.std(axis=1, ddof=1)
-    out["n_members"] = wide.notna().sum(axis=1)
+    # Columns are gathered and joined in one concat: with TabPFN's 49
+    # quantiles x 10 members that is ~500 columns, and adding them one at a
+    # time fragments the frame (thousands of PerformanceWarnings per job).
+    cols = {"y_pred": wide.mean(axis=1), "ens_sd": wide.std(axis=1, ddof=1),
+            "n_members": wide.notna().sum(axis=1)}
     if "t_pred" in long.columns:
-        out["t_pred"] = long.groupby(key)["t_pred"].mean().loc[wide.index]
+        cols["t_pred"] = long.groupby(key)["t_pred"].mean().loc[wide.index]
     for m in wide.columns:
-        out[f"pm_{m}"] = wide[m]
+        cols[f"pm_{m}"] = wide[m]
     qcols = sorted((c for c in long.columns if c.startswith("_q")),
                    key=lambda c: int(c[2:]))
     for c in qcols:            # (unit-year, member) quantiles, member-major
         w = long.pivot_table(index=key, columns="member", values=c).loc[wide.index]
         for m in w.columns:
-            out[f"{c}_{m}"] = w[m]
+            cols[f"{c}_{m}"] = w[m]
+    out = pd.concat([first[keep].loc[wide.index], pd.DataFrame(cols)], axis=1)
     out["residual"] = out["y_pred"] - out["y_true"]
     return out.reset_index()
 
@@ -722,7 +724,7 @@ def add_probabilities(train, pred, feats, a, hidden, ref, ref_feature) -> pd.Dat
     clim = pred["y_clim"].to_numpy(float)
     rt = pred["y_true"].to_numpy(float) - clim
     pred = pred.assign(y_cat=lab.label(units, rt), q1=q1, q2=q2, resid_true=rt,
-                       resid_pred=pred["y_pred"].to_numpy(float) - clim)
+                       resid_pred=pred["y_pred"].to_numpy(float) - clim).copy()
     pred["crps_clim"] = crps_climatology(lab, units, rt)
     sd_u = lab.sd_for(units)
 

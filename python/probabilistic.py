@@ -261,7 +261,12 @@ def score_probabilistic(df: pd.DataFrame, prefix: str = "") -> dict:
     spread-skill. `prefix` names a variant (raw_, dressed_) so several sets of
     probabilities from one run can sit in one metrics row.
     """
+    import warnings
+    from sklearn.exceptions import UndefinedMetricWarning
     from sklearn.metrics import roc_auc_score
+    # Within one held-out year every unit can share a class (a national
+    # drought), so a per-fold AUC is often undefined. It is returned as NaN.
+    warnings.filterwarnings("ignore", category=UndefinedMetricWarning)
     P = df[[f"{prefix}p_{c}" for c in TERCILE_CLASSES]].to_numpy(float)
     O = onehot(df["y_cat"])
     clim = np.full_like(P, 1 / 3)
