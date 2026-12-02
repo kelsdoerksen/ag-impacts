@@ -561,6 +561,7 @@ def main(argv=None):
     # Per-AOI district maps.
     fig_maps_per_aoi(share, L, out)
     global_maps_pair(share, L, out)
+    fig_lead_loss_maps(share, L, out)
     print(f"\nfigures and tables in {out}")
 
 
@@ -1050,6 +1051,130 @@ def global_maps_pair(share, L, out, aois=None):
             "District R² over only 3 test years: noisy by construction. Read the overall "
             "colour, not individual districts.")
         save(fig, out, f"fig13_global_map_{aoi}")
+
+
+
+
+# ------------------------------------------------------------------ lead-loss maps
+def cropland_density(share, aoi) -> pd.Series:
+    """Cropland share of each district's land, from the same weight table."""
+    f = share / "era5" / aoi / "grid" / f"weights_{aoi}.parquet"
+    if not f.exists():
+        return pd.Series(dtype=float)
+    w = pd.read_parquet(f)
+    cell_km2 = (111.32 * 0.25) ** 2 * np.cos(np.deg2rad(w["lat"].to_numpy(float)))
+    land = pd.Series(cell_km2 * w["coverage_frac"].to_numpy(float),
+                     index=w["adm2_id"].astype(str)).groupby(level=0).sum()
+    return (cropland_area(share, aoi) / land).where(land > 0)
+
+
+def cropland_area(share, aoi) -> pd.Series:
+    """Cropland area per district (km²) from the climate area-weighting table.
+
+    grid/weights_{AOI}.parquet (R/pixel-store.R) holds, per pixel-district
+    pair, coverage_frac (share of the pixel inside the district) and
+    cropland_frac (the pixel's harvested-area fraction from the cropland
+    GeoTIFF). Area = sum over pixels of cell area x coverage x cropland, on
+    the ERA5 0.25° grid. The SAME raster that weights the climate features,
+    so importance and inputs come from one cropland layer. It is cropland,
+    not maize-specific.
+    """
+    f = share / "era5" / aoi / "grid" / f"weights_{aoi}.parquet"
+    if not f.exists():
+        return pd.Series(dtype=float)
+    w = pd.read_parquet(f)
+    cell_km2 = (111.32 * 0.25) ** 2 * np.cos(np.deg2rad(w["lat"].to_numpy(float)))
+    a = cell_km2 * w["coverage_frac"].to_numpy(float) * w["cropland_frac"].to_numpy(float)
+    return pd.Series(a, index=w["adm2_id"].astype(str)).groupby(level=0).sum()
+
+
+def weighted_r2(d: pd.DataFrame, area: pd.Series) -> float:
+    """Cropland-weighted R² anomaly: 1 - sum a_u SSE_u / sum a_u SSE_clim_u,
+    each district's errors averaged over its years so a long record does not
+    count twice."""
+    s = d.groupby("adm2_id")[["sse", "ssc"]].mean()
+    a = area.reindex(s.index.astype(str)).fillna(0.0).to_numpy()
+    den = float((a * s.ssc.to_numpy()).sum())
+    return 1 - float((a * s.sse.to_numpy()).sum()) / den if den > 0 else float("nan")
+
+
+def fig_lead_loss_maps(share, L, out, aois=None, leads=("fy1", "fy2", "fy3"),
+                       model="ridge", target="anomaly_p", fade_density=0.05):
+    """Per AOI: ERA5 district skill, then the change at each DCPP lead."""
+    from matplotlib.colors import to_rgba
+    from report_dcpp_era5 import local_equal_area, view_extent
+    cache = out / "_map_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    arms = ["era5", *leads]
+    rows = []
+    for aoi in (aois or sorted(set(L.aoi))):
+        g = load_group(L, aoi, target, model, arms)
+        have = [a for a in arms if a in g]
+        if "era5" not in have or len(have) < 2:
+            print(f"  {aoi}: skipped ({have})")
+            continue
+        sk = {a: unit_skill(g[a]) for a in have}
+        area = cropland_area(share, aoi)
+        ids = set(sk["era5"].index.astype(str))
+        poly = _unit_polys(share, aoi, ids, cache)
+        poly = poly.to_crs(local_equal_area(poly.total_bounds))
+        box, _ = view_extent(poly)
+        px, py = 0.04 * (box[2] - box[0]), 0.04 * (box[3] - box[1])
+        box = (box[0] - px, box[1] - py, box[2] + px, box[3] + py)
+        # Faded: districts where cropland is under fade_density of the land.
+        # Density, not absolute area: a vast Amazon municipality at 2% cropland
+        # can hold more cropland km² than a small, intensively farmed one.
+        dens = cropland_density(share, aoi).reindex(sorted(ids))
+        minor = set(dens.index[dens.fillna(0.0) < fade_density])
+        poly = poly.assign(minor=poly.adm_id.astype(str).isin(minor))
+
+        w_r2 = {x: weighted_r2(g[x], area) for x in have}
+        fig, axes = plt.subplots(1, len(have), figsize=(3.9 * len(have), 4.9))
+        axs = np.atleast_1d(axes)
+        for ax, x in zip(axs, have):
+            val = sk[x] if x == "era5" else (sk[x] - sk["era5"])
+            p = poly.assign(v=poly.adm_id.map(val).clip(-0.5, 0.5))
+            major, faded = p[~p.minor], p[p.minor]
+            major.plot(ax=ax, column="v", cmap=DIVERGING, vmin=-0.5, vmax=0.5,
+                       edgecolor="white", lw=0.15, missing_kwds={"color": "#d9d9d9"})
+            if not faded.empty:
+                cols = [to_rgba(DIVERGING(v + 0.5), 0.22) if np.isfinite(v)
+                        else to_rgba("#d9d9d9", 0.4) for v in faded.v]
+                faded.plot(ax=ax, color=cols, edgecolor="#d0d0d0", lw=0.1)
+            ax.set_xlim(box[0], box[2]), ax.set_ylim(box[1], box[3])
+            ax.set_axis_off()
+            if x == "era5":
+                ax.set_title(f"ERA5: best case\ncropland-weighted R² {w_r2[x]:+.2f}",
+                             loc="left", fontsize=12)
+            else:
+                ax.set_title(f"DCPP {x.upper()} minus ERA5\n"
+                             f"cropland-weighted R² {w_r2[x]:+.2f} "
+                             f"({w_r2[x] - w_r2['era5']:+.2f})", loc="left", fontsize=12)
+            rows.append({"aoi": aoi, "arm": x, "r2_cropland_weighted": w_r2[x],
+                         "r2_unweighted": metric_ci(g[x], "r2_anom")[0],
+                         "n_districts": len(ids), "n_faded": len(minor)})
+        sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.5, 0.5))
+        fig.colorbar(sm, ax=axs[0], orientation="horizontal", fraction=0.05, pad=0.03
+                     ).set_label("district R² anomaly")
+        fig.colorbar(sm, ax=list(axs[1:]), orientation="horizontal", fraction=0.05,
+                     pad=0.03, shrink=0.6).set_label(
+            "change in district R² vs ERA5  (red = skill lost to the forecast)")
+        fig.suptitle(f"{aoi}: from observed weather to a 1-3 year forecast", x=0.02,
+                     ha="left", y=1.04, fontsize=14)
+        ny = g["era5"].harvest_year.nunique()
+        SUBTITLE[f"fig14_lead_loss_{aoi}"] = (
+            f"Detrended maize yield anomaly, ridge, one model for {aoi}, leave-one-year-out "
+            f"over {ny} years; every panel scores the same districts and years. Faded: "
+            f"districts with under {fade_density:.0%} cropland ({len(minor)} of "
+            f"{len(ids)}), from the cropland raster used to weight the climate inputs. "
+            f"Cropland-weighted R² weights each district's errors by its cropland area. "
+            f"DCPP predictions are near zero, so where ERA5 did worse than the trend "
+            f"the difference reads as a gain. Clipped at ±0.5.")
+        save(fig, out, f"fig14_lead_loss_{aoi}")
+    T = pd.DataFrame(rows)
+    if not T.empty:
+        T.to_csv(out / "table_lead_loss_cropland_weighted.csv", index=False)
+    return T
 
 
 if __name__ == "__main__":
