@@ -66,13 +66,16 @@ def load_by_unit(path: Path, cfg: tuple[str, str, str]) -> pd.DataFrame:
 
 
 def plot_aoi(aoi: str, u: pd.DataFrame, polys, arms: list[str], metric: str,
-             vlim: float, out: Path, font: str | None) -> list[dict]:
+             vlim: float, out: Path, font: str | None, red_bad: bool = False) -> list[dict]:
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
     if font:
         plt.rcParams["font.family"] = font
-    cmap = LinearSegmentedColormap.from_list(
-        "div", ["#1f5fae", "#8fb4e0", "#eeeeec", "#f2a37a", "#b8460c"])
+    # default: blue = negative, orange = positive; --red-bad: red = negative,
+    # blue = positive, matching agu_target_maps.py
+    colours = (["#b81f20", "#f19a9a", "#eeeeec", "#9dc8f7", "#1757ac"] if red_bad
+               else ["#1f5fae", "#8fb4e0", "#eeeeec", "#f2a37a", "#b8460c"])
+    cmap = LinearSegmentedColormap.from_list("div", colours)
     norm = TwoSlopeNorm(vmin=-vlim, vcenter=0, vmax=vlim)
 
     shown = set(u.adm2_id)
@@ -119,7 +122,7 @@ def plot_aoi(aoi: str, u: pd.DataFrame, polys, arms: list[str], metric: str,
     fig.suptitle(f"{NAME.get(aoi, aoi)} — {len(drawn)} districts"
                  + (f", {outside} outside view" if outside else ""), x=0.01, ha="left", fontsize=14)
     fig.subplots_adjust(left=0.01, right=0.99, top=0.86, bottom=0.2, wspace=0.04)
-    fig.savefig(out, facecolor="white")
+    fig.savefig(out, facecolor="white", bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
     return rows
 
@@ -139,6 +142,8 @@ def main(argv=None) -> int:
     p.add_argument("--cov", default="clim")
     p.add_argument("--font", default="DM Sans", help="'' for matplotlib's default")
     p.add_argument("--out")
+    p.add_argument("--red-bad", action="store_true",
+                   help="red = negative, blue = positive (default blue -> orange)")
     a = p.parse_args(argv)
 
     import matplotlib
@@ -165,7 +170,7 @@ def main(argv=None) -> int:
             print(f"  {aoi}: no adm2_id matched {aoi}.shp -- check the id spelling")
             continue
         f = out / f"district_{a.metric}_{aoi}.png"
-        rows += plot_aoi(aoi, ua, polys, arms, a.metric, a.vlim, f, a.font or None)
+        rows += plot_aoi(aoi, ua, polys, arms, a.metric, a.vlim, f, a.font or None, a.red_bad)
         print(f"  {aoi}: wrote {f.name}")
     if rows:
         s = pd.DataFrame(rows)
