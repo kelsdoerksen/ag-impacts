@@ -126,7 +126,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     share, out = Path(a.share), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    cache = out.parent / "maps_by_target" / "_map_cache"
+    cache = OUT.parent / "maps_by_target" / "_map_cache"   # shared polygon cache
     data = load(share)
     allc = []
     for aoi in a.aois.split(","):
