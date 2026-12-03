@@ -44,6 +44,9 @@ COLORS = ["#b81f20", "#f19a9a", "#e3e3e3", "#9dc8f7", "#338ced", "#0f4a96"]
 BIN_LABELS = ["worse than reference\n(< -0.2)", "slightly worse\n(-0.2 to -0.05)",
               "no skill\n(-0.05 to 0.05)", "some skill\n(0.05 to 0.2)",
               "good\n(0.2 to 0.4)", "strong\n(> 0.4)"]
+# --warm-good: blue = worse, red = skill, matching the earlier talk figures
+# (claude_agu_result_figures, blue -> orange diverging).
+COLORS_WARM_GOOD = ["#1f5fae", "#9dc8f7", "#e3e3e3", "#f6b3b3", "#ec4647", "#a51618"]
 CMAP = ListedColormap(COLORS)
 NORM = BoundaryNorm([-10, -0.2, -0.05, 0.05, 0.2, 0.4, 10], CMAP.N)
 
@@ -247,7 +250,14 @@ def main(argv=None):
     p.add_argument("--out", default="/Users/kdoerkse/Documents/UCT/AgImpacts/AGU/maps_by_target")
     p.add_argument("--targets", default=",".join(TARGETS))
     p.add_argument("--aois", default="")
+    p.add_argument("--warm-good", action="store_true",
+                   help="red = skill, blue = worse (default is the reverse). "
+                        "Use a separate --out: a subset run rewrites overview_targets.csv")
     a = p.parse_args(argv)
+    if a.warm_good:
+        global COLORS, CMAP
+        COLORS = COLORS_WARM_GOOD
+        CMAP = ListedColormap(COLORS)
     share, out = Path(a.share), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     cache = out / "_map_cache"
