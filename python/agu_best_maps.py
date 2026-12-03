@@ -50,13 +50,15 @@ def load(share: Path):
     return d
 
 
-def candidates(data, aoi: str) -> pd.DataFrame:
+def candidates(data, aoi: str, lag: int | None = None) -> pd.DataFrame:
     rows = []
     specs = [("size", "agu2026", "anomaly", "r_anom"), ("size", "v2", "anomaly_p", "r_anom"),
              ("direction", "agu2026", "direction", "hss")]
     for kind, suite, target, metric in specs:
         o = data[suite][0]
         o = o[(o.aoi == aoi) & (o.target == target)]
+        if kind == "direction" and lag:
+            o = o[o.ref_lag == lag]
         keys = ["model", "ref_lag"] if kind == "direction" else ["model"]
         for k, g in o.groupby(keys):
             k = k if isinstance(k, tuple) else (k,)
@@ -93,7 +95,7 @@ def direction_map(data, best, out: Path, share: Path, cache: Path):
                                 f"Direction vs {lag} years earlier (up / flat / down)",
                                 "Heidke skill")
     atm.TARGET_NOTE["direction"] = (f"Classifier: up / flat / down vs the yield {lag} years "
-                                    f"earlier; best of {best.n_cand} model x lag choices. "
+                                    f"earlier; best of {best.n_cand} models. "
                                     f"0 = chance.")
     o, u = data["agu2026"]
     U = atm.select(u, "direction", best.model, {"ref_lag": lag})
@@ -118,6 +120,9 @@ def main(argv=None):
     p.add_argument("--share", default=str(SHARE))
     p.add_argument("--out", default=str(OUT))
     p.add_argument("--aois", default="BR,SN")
+    p.add_argument("--direction-lag", type=int, default=3,
+                   help="reference year for direction, the same for every AOI so the "
+                        "up/down classes mean the same thing; 0 = pick the best lag too")
     a = p.parse_args(argv)
     share, out = Path(a.share), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -125,7 +130,7 @@ def main(argv=None):
     data = load(share)
     allc = []
     for aoi in a.aois.split(","):
-        c = candidates(data, aoi)
+        c = candidates(data, aoi, a.direction_lag or None)
         allc.append(c)
         for kind in ("size", "direction"):
             ck = c[c.kind == kind]
