@@ -105,6 +105,7 @@ def direction_map(data, best, out: Path, share: Path, cache: Path):
     ov = {a: float(O[O.arm == a].hss.iloc[0]) for a in atm.ARMS}
     ids = set(data["agu2026"][1].query("aoi == @best.aoi").adm2_id)
     poly = atm.raw_polys(share, best.aoi, ids, cache)
+    atm.FRAME_ALL = True
     tmp = out / "_direction_tmp"
     atm.aoi_map(poly, vals, ov, "direction", best.aoi, tmp)
     f = out / f"talk_best_direction_{best.aoi}.png"

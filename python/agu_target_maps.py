@@ -45,6 +45,7 @@ BIN_LABELS = ["worse than reference\n(< -0.2)", "slightly worse\n(-0.2 to -0.05)
               "no skill\n(-0.05 to 0.05)", "some skill\n(0.05 to 0.2)",
               "good\n(0.2 to 0.4)", "strong\n(> 0.4)"]
 CMAP = ListedColormap(COLORS)
+FRAME_ALL = False
 NORM = BoundaryNorm([-10, -0.2, -0.05, 0.05, 0.2, 0.4, 10], CMAP.N)
 
 # target -> (suite, model, metric, extra filter, label, metric label)
@@ -160,7 +161,10 @@ def aoi_map(poly, unit_vals, overall_vals, target, aoi, out: Path):
     sc = poly[poly.adm_id.isin(scored)]
     crs = local_equal_area((sc if not sc.empty else poly).total_bounds)
     poly = poly.to_crs(crs)
-    box, n_out = view_extent(poly[poly.adm_id.isin(scored)] if not sc.empty else poly)
+    # FRAME_ALL: frame the whole country (view_extent still trims FR/US
+    # overseas units), so districts without scores are not cut off the edge.
+    frame = poly if (FRAME_ALL or sc.empty) else poly[poly.adm_id.isin(scored)]
+    box, n_out = view_extent(frame)
     px, py = 0.03 * (box[2] - box[0]), 0.03 * (box[3] - box[1])
     box = (box[0] - px, box[1] - py, box[2] + px, box[3] + py)
     outline = country_outline(poly)
