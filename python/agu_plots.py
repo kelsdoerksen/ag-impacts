@@ -66,7 +66,8 @@ def load_by_unit(path: Path, cfg: tuple[str, str, str]) -> pd.DataFrame:
 
 
 def plot_aoi(aoi: str, u: pd.DataFrame, polys, arms: list[str], metric: str,
-             vlim: float, out: Path, font: str | None, red_bad: bool = False) -> list[dict]:
+             vlim: float, out: Path, font: str | None, red_bad: bool = False,
+             title_extra: str = "") -> list[dict]:
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
     if font:
@@ -120,7 +121,7 @@ def plot_aoi(aoi: str, u: pd.DataFrame, polys, arms: list[str], metric: str,
     cb.outline.set_visible(False); cb.ax.tick_params(length=0, labelsize=9)
     cb.set_label(f"{metric} per district (outlined: one-sided p < 0.05)", fontsize=10)
     fig.suptitle(f"{NAME.get(aoi, aoi)} — {len(drawn)} districts"
-                 + (f", {outside} outside view" if outside else ""), x=0.01, ha="left", fontsize=14)
+                 + (f", {outside} outside view" if outside else "") + title_extra, x=0.01, ha="left", fontsize=14)
     fig.subplots_adjust(left=0.01, right=0.99, top=0.86, bottom=0.2, wspace=0.04)
     fig.savefig(out, facecolor="white", bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)

@@ -194,7 +194,8 @@ def aoi_map(poly, unit_vals, overall_vals, target, aoi, out: Path):
     fig.suptitle(f"{aoi}: {label}", x=0.01, ha="left", va="top", y=1 - 0.12 / H,
                  fontsize=17)
     model_name = {"ridge": "ridge", "rf": "random forest", "tabpfn": "TabPFN",
-                  "logreg": "logistic regression"}[model]
+                  "logreg": "logistic regression", "gbm": "gradient boosting",
+                  "xgb": "XGBoost", "mlp": "MLP"}[model]
     fig.text(0.01, 1 - 0.50 / H, f"{TARGET_NOTE[target]} Model: {model_name}, one per country, "
              f"leave-one-year-out. Same districts and years in every panel. "
              f"White: no yield data.", fontsize=11, color=INK2, ha="left",
