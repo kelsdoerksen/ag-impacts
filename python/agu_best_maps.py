@@ -121,9 +121,9 @@ def main(argv=None):
     p.add_argument("--share", default=str(SHARE))
     p.add_argument("--out", default=str(OUT))
     p.add_argument("--aois", default="BR,SN")
-    p.add_argument("--direction-lag", type=int, default=3,
-                   help="reference year for direction, the same for every AOI so the "
-                        "up/down classes mean the same thing; 0 = pick the best lag too")
+    p.add_argument("--direction-lag", default="BR:5,SN:3",
+                   help="reference year for direction: one number for every AOI, or "
+                        "per AOI as BR:5,SN:3 (the talk's choice); 0 = pick the best lag too")
     a = p.parse_args(argv)
     share, out = Path(a.share), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -131,7 +131,10 @@ def main(argv=None):
     data = load(share)
     allc = []
     for aoi in a.aois.split(","):
-        c = candidates(data, aoi, a.direction_lag or None)
+        lags = dict(x.split(":") for x in a.direction_lag.split(",")) if ":" in a.direction_lag \
+            else {}
+        lag = int(lags.get(aoi, a.direction_lag if not lags else 3))
+        c = candidates(data, aoi, lag or None)
         allc.append(c)
         for kind in ("size", "direction"):
             ck = c[c.kind == kind]
